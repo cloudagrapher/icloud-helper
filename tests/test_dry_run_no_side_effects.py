@@ -719,3 +719,23 @@ class TestProbeUnsubscribeLinkDryRunNoSideEffects:
             mock_urlopen.assert_not_called()
         assert result["simulated"] is True
         assert result["blocked_by"] == "allow_body_link_unsubscribe"
+
+
+@pytest.mark.parametrize("flag,confirm", [(False, True), (True, False)])
+def test_remote_archive_dry_paths_open_no_session(flag, confirm):
+    """Flag off or confirm False: archive_inbox_messages never opens IMAP."""
+    import icloud_helper.actions as actions
+    import icloud_helper.mcp_server as srv
+
+    cfg = MagicMock()
+    cfg.allow_remote_inbox_archive = flag
+    cfg.allow_confirmed_actions = False
+    cfg.actions.archive_folder = "Archive"
+    cfg.actions.trash_folder = "Deleted Messages"
+    cfg.actions.max_moves_per_run = 50
+    with patch.object(srv, "_config", cfg), patch.object(
+        actions, "open_readwrite_session"
+    ) as sess:
+        result = srv.archive_inbox_messages([1, 2], 12345, confirm)
+    assert result["simulated"] is True
+    sess.assert_not_called()

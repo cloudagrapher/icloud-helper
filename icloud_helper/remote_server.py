@@ -4,10 +4,13 @@ This is a second, separate entrypoint next to the local stdio server in
 ``mcp_server.py``.  It reuses the same tool functions but:
 
 - registers only the read tools in ``READ_TOOLS`` (no move, trash,
-  unsubscribe, probe, policy writes, local file writes or config dump);
+  unsubscribe, probe, policy writes, local file writes or config dump),
+  plus ``archive_inbox_messages`` (INBOX to Archive MOVE only) when
+  ``allow_remote_inbox_archive=true`` in config.toml;
 - turns on process-wide read-only mode (``readonly_guard``) before serving,
   so IMAP read-write SELECT, unsubscribe HTTP egress and SMTP sends refuse
-  to run even if a tool were exposed by mistake;
+  to run even if a tool were exposed by mistake (the one exemption is the
+  INBOX read-write SELECT inside the archive tool);
 - requires OAuth: FastMCP's GitHub OAuth proxy presents Dynamic Client
   Registration / CIMD to Claude and signs users in with one pre-registered
   GitHub OAuth app; and
@@ -70,6 +73,8 @@ READ_TOOLS = (
 )
 # get_attachment is exposed through the no-save wrapper below, not directly.
 REMOTE_TOOL_NAMES = READ_TOOLS + ("get_attachment",)
+# Registered only when allow_remote_inbox_archive=true in config.toml.
+ARCHIVE_TOOL = "archive_inbox_messages"
 
 
 class ConfigError(ValueError):
@@ -308,6 +313,8 @@ def build_server(auth: Any = None) -> RemoteFastMCP:
     for name in READ_TOOLS:
         server.tool(getattr(core, name))
     server.tool(_no_save_get_attachment(core.get_attachment))
+    if core._config.allow_remote_inbox_archive:  # pylint: disable=protected-access
+        server.tool(getattr(core, ARCHIVE_TOOL))
     return server
 
 
@@ -320,9 +327,19 @@ def main() -> None:
     settings = RemoteSettings.from_env(os.environ)
     readonly_guard.enable()
     server = build_server(auth=build_auth(settings))
+    from icloud_helper import mcp_server as core  # pylint: disable=import-outside-toplevel
+
+    armed = core._config.allow_remote_inbox_archive  # pylint: disable=protected-access
+    if armed:
+        logger.warning(
+            "allow_remote_inbox_archive is ON: %s can move INBOX mail to "
+            "Archive remotely",
+            ARCHIVE_TOOL,
+        )
     logger.info(
-        "icloud-helper remote: read-only, %d tools, allowed GitHub login %s%s",
-        len(REMOTE_TOOL_NAMES),
+        "icloud-helper remote: %s, %d tools, allowed GitHub login %s%s",
+        "read-only + INBOX to Archive move" if armed else "read-only",
+        len(REMOTE_TOOL_NAMES) + (1 if armed else 0),
         settings.allowed_login,
         f" (id {settings.allowed_id})" if settings.allowed_id else "",
     )

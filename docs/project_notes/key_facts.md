@@ -23,7 +23,7 @@ Non-sensitive project configuration and constants. **No secret values here** —
 
 ## Config flags + defaults (`config.toml`)
 
-- `dry_run = true` (governs legacy/cron path only), `allow_mcp_policy_writes = false`.
+- `dry_run = true` (governs legacy/cron path only), `allow_mcp_policy_writes = false`, `allow_remote_inbox_archive = false` (remote-only archive switch, ADR-020).
 - **ARMED (2026-06-30, ADR-014):** `allow_confirmed_actions = true` + `allow_delete = true` — Cowork can execute live moves/trashes/unsubscribes (per-call `confirm=true` + valid uidvalidity still required). Server logs a WARNING at startup while armed. To disarm, set both back to `false` and relaunch.
 - `disposition = "move_to_unsubscribed"`, `max_unsubscribes_per_run = 5`.
 - `[actions]` `max_moves_per_run = 50`, `max_trashes_per_run = 50`, `archive_folder = "Archive"`, `trash_folder = "Deleted Messages"`.
@@ -41,6 +41,7 @@ Non-sensitive project configuration and constants. **No secret values here** —
 
 - Entrypoint: `python -m icloud_helper.remote_server` (Streamable HTTP, default `0.0.0.0:8765/mcp`). Deps: `requirements-remote.txt` (`fastmcp==3.4.11`, do NOT bump to 4.x while stdio uses `mcp` 1.x).
 - 5 tools: `list_messages`, `get_message_body`, `list_flagged_messages`, `find_unsubscribe_links`, `get_attachment` (no `save_to`). Read-only guard on (`ICLOUD_HELPER_READ_ONLY=1`).
+- 6th tool `archive_inbox_messages` (INBOX to Archive, MOVE only) only when `allow_remote_inbox_archive = true` in config.toml (default false, ADR-020). Independent of `allow_confirmed_actions`. Startup logs a WARNING and `read-only + INBOX to Archive move, 6 tools` when armed. Kill switch: set false, restart.
 - Env: `ICLOUD_HELPER_PUBLIC_URL`, `_GITHUB_CLIENT_ID`, `_GITHUB_CLIENT_SECRET_FILE`, `_ALLOWED_GITHUB_LOGIN`, `_ALLOWED_GITHUB_ID`, `_JWT_KEY_FILE`, `_ALLOW_CLAUDE_CODE`, `_HOST`/`_PORT`/`_PATH`; `FASTMCP_HOME` for OAuth state. Secrets by file only.
 - Deploy files (ADR-019, Cloudflare Tunnel, no VPS): `deploy/unraid/compose.yaml`, `deploy/cloudflare/waf-rules.txt`, `deploy/README.md` (setup + kill switch).
 - Tunnel service URL: `http://172.17.0.1:8765` (docker0 gateway; port published only there, not on the LAN).

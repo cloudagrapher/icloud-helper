@@ -79,10 +79,76 @@ def _tool_names(server) -> set:
 # ---------------------------------------------------------------------------
 
 
-def test_only_read_tools_are_registered():
-    names = _tool_names(rs.build_server())
+def _server_with_archive_flag(monkeypatch, value: bool):
+    from icloud_helper import mcp_server as core
+
+    monkeypatch.setattr(core._config, "allow_remote_inbox_archive", value)
+    return rs.build_server()
+
+
+def test_only_read_tools_are_registered(monkeypatch):
+    names = _tool_names(_server_with_archive_flag(monkeypatch, False))
     assert names == set(rs.REMOTE_TOOL_NAMES)
     assert not names & _FORBIDDEN_TOOLS
+
+
+def test_archive_tool_registered_only_when_flag_on(monkeypatch):
+    server = _server_with_archive_flag(monkeypatch, True)
+    names = _tool_names(server)
+    assert names == set(rs.REMOTE_TOOL_NAMES) | {rs.ARCHIVE_TOOL}
+    assert not names & _FORBIDDEN_TOOLS
+    tools = {t.name: t for t in asyncio.run(server.list_tools())}
+    props = tools[rs.ARCHIVE_TOOL].parameters["properties"]
+    assert set(props) == {"uids", "uidvalidity", "confirm"}
+
+
+@pytest.mark.parametrize("bad_uids", [[True], [5.0], ["7"], [2**40]])
+def test_archive_tool_rejects_non_strict_uids_via_fastmcp(monkeypatch, bad_uids):
+    """Pydantic must not coerce bool/float/str UIDs; no IMAP session opens."""
+    from fastmcp import Client
+
+    from icloud_helper import actions
+
+    server = _server_with_archive_flag(monkeypatch, True)
+
+    async def _call():
+        async with Client(server) as client:
+            return await client.call_tool(
+                rs.ARCHIVE_TOOL,
+                {"uids": bad_uids, "uidvalidity": 1, "confirm": True},
+                raise_on_error=False,
+            )
+
+    with patch.object(actions, "open_readwrite_session") as sess:
+        result = asyncio.run(_call())
+    sess.assert_not_called()
+    payload = result.structured_content or {}
+    assert result.is_error or "error" in payload
+
+
+@pytest.mark.parametrize("field,value", [
+    ("confirm", "true"), ("confirm", "yes"), ("confirm", 1),
+    ("uidvalidity", 0), ("uidvalidity", True), ("uids", []),
+    ("uids", list(range(1, 52))),
+])
+def test_archive_tool_schema_rejects_loose_values(monkeypatch, field, value):
+    from fastmcp import Client
+
+    from icloud_helper import actions
+
+    server = _server_with_archive_flag(monkeypatch, True)
+    args = {"uids": [1], "uidvalidity": 1, "confirm": True}
+    args[field] = value
+
+    async def _call():
+        async with Client(server) as client:
+            return await client.call_tool(
+                rs.ARCHIVE_TOOL, args, raise_on_error=False)
+
+    with patch.object(actions, "open_readwrite_session") as sess:
+        result = asyncio.run(_call())
+    sess.assert_not_called()
+    assert result.is_error
 
 
 def test_remote_get_attachment_has_no_save_to():
@@ -244,6 +310,48 @@ def test_guard_blocks_readwrite_select():
     imap = MagicMock()
     with pytest.raises(readonly_guard.ReadOnlyModeError):
         select_folder_readwrite(imap, "INBOX")
+    imap.select.assert_not_called()
+
+
+def test_exemption_allows_only_inbox_select():
+    readonly_guard.enable()
+    imap = MagicMock()
+    imap.select.return_value = ("OK", [b"3"])
+    with readonly_guard.exempt(readonly_guard.INBOX_ARCHIVE_MOVE):
+        select_folder_readwrite(imap, "INBOX")
+        imap.select.assert_called_once_with("INBOX", readonly=False)
+        for folder in ("Junk", "Archive"):
+            with pytest.raises(readonly_guard.ReadOnlyModeError):
+                select_folder_readwrite(imap, folder)
+        with pytest.raises(readonly_guard.ReadOnlyModeError):
+            unsubscribe.unsubscribe_one_click(
+                sender="a@example.com", url="https://example.com/u",
+                dry_run=False,
+            )
+    assert imap.select.call_count == 1
+
+
+def test_exemption_cleared_after_block_and_after_exception():
+    readonly_guard.enable()
+    imap = MagicMock()
+    with readonly_guard.exempt(readonly_guard.INBOX_ARCHIVE_MOVE):
+        pass
+    with pytest.raises(readonly_guard.ReadOnlyModeError):
+        select_folder_readwrite(imap, "INBOX")
+    with pytest.raises(RuntimeError):
+        with readonly_guard.exempt(readonly_guard.INBOX_ARCHIVE_MOVE):
+            raise RuntimeError("boom")
+    with pytest.raises(readonly_guard.ReadOnlyModeError):
+        select_folder_readwrite(imap, "INBOX")
+    imap.select.assert_not_called()
+
+
+def test_wrong_exemption_name_does_not_pass():
+    readonly_guard.enable()
+    imap = MagicMock()
+    with readonly_guard.exempt("something_else"):
+        with pytest.raises(readonly_guard.ReadOnlyModeError):
+            select_folder_readwrite(imap, "INBOX")
     imap.select.assert_not_called()
 
 

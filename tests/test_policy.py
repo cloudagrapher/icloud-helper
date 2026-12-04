@@ -28,6 +28,12 @@ class TestLoadConfig:
         assert result.allow_delete is False
         assert result.folders == ["INBOX"]
 
+    def test_remote_archive_flag_default_and_parse(self, tmp_path):
+        assert load_config(tmp_path / "none.toml").allow_remote_inbox_archive is False
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text("allow_remote_inbox_archive = true\n", encoding="utf-8")
+        assert load_config(cfg_file).allow_remote_inbox_archive is True
+
     def test_missing_file_logs_warning(self, tmp_path, caplog):
         with caplog.at_level(logging.WARNING, logger="icloud_helper.policy"):
             load_config(tmp_path / "config.toml")

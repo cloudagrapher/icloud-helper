@@ -11,8 +11,14 @@ import imaplib
 import unittest
 from unittest.mock import MagicMock, call, patch
 
-from icloud_helper.actions import move_message, trash_message
+from icloud_helper.actions import (
+    MoveOutcomeUnknown,
+    move_message,
+    move_uids_strict,
+    trash_message,
+)
 from icloud_helper.disposition import DispositionResult
+from icloud_helper.imap_client import has_capability
 
 
 # ---------------------------------------------------------------------------
@@ -368,3 +374,123 @@ class TestSpecialUseResolutionInActions(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMoveUidsStrict(unittest.TestCase):
+    """move_uids_strict: SEARCH + one MOVE (+ verifying SEARCH), nothing else."""
+
+    def test_only_search_and_move(self) -> None:
+        imap = _make_imap()
+        imap.uid.side_effect = [
+            ("OK", [b"5 7"]), ("OK", [b""]), ("OK", [b""])]
+        out = move_uids_strict(imap, [7, 5, 9], "Archive")
+        self.assertEqual((out.moved, out.missing, out.not_moved),
+                         ([5, 7], [9], []))
+        cmds = [c.args[0] for c in imap.uid.call_args_list]
+        self.assertEqual(cmds, ["SEARCH", "MOVE", "SEARCH"])
+        self.assertEqual(
+            imap.uid.call_args_list[1].args, ("MOVE", "5,7", '"Archive"')
+        )
+        imap.create.assert_not_called()
+        imap.copy.assert_not_called()
+        imap.store.assert_not_called()
+        imap.expunge.assert_not_called()
+        imap.list.assert_not_called()
+
+    def test_none_present_issues_no_move(self) -> None:
+        imap = _make_imap()
+        imap.uid.side_effect = [("OK", [b""])]
+        out = move_uids_strict(imap, [1], "Archive")
+        self.assertEqual((out.moved, out.missing), ([], [1]))
+        self.assertEqual(imap.uid.call_count, 1)
+
+    def test_move_no_reports_not_moved(self) -> None:
+        imap = _make_imap()
+        imap.uid.side_effect = [
+            ("OK", [b"1"]), ("NO", [b"x"]), ("OK", [b"1"])]
+        out = move_uids_strict(imap, [1], "Archive")
+        self.assertEqual(out.not_moved, [1])
+        self.assertIn("refused", out.error)
+
+    def test_bad_is_contained_abort_is_unknown(self) -> None:
+        imap = _make_imap()
+        imap.uid.side_effect = [
+            ("OK", [b"1"]), imaplib.IMAP4.error("BAD"), ("OK", [b"1"])]
+        self.assertEqual(move_uids_strict(imap, [1], "Archive").not_moved, [1])
+        imap = _make_imap()
+        imap.uid.side_effect = [("OK", [b"1"]), imaplib.IMAP4.abort("x")]
+        with self.assertRaises(MoveOutcomeUnknown):
+            move_uids_strict(imap, [1], "Archive")
+
+    def test_recheck_failure_is_unknown_not_moved(self) -> None:
+        for second in (("NO", [b"x"]), imaplib.IMAP4.error("boom")):
+            for move in (("NO", [b"x"]), imaplib.IMAP4.error("BAD")):
+                imap = _make_imap()
+                imap.uid.side_effect = [("OK", [b"1"]), move, second]
+                with self.assertRaises(MoveOutcomeUnknown):
+                    move_uids_strict(imap, [1], "Archive")
+
+    def test_oserror_is_unknown(self) -> None:
+        imap = _make_imap()
+        imap.uid.side_effect = [("OK", [b"1"]), TimeoutError("t")]
+        with self.assertRaises(MoveOutcomeUnknown):
+            move_uids_strict(imap, [1], "Archive")
+        imap = _make_imap()
+        imap.uid.side_effect = [
+            ("OK", [b"1"]), ("NO", [b"x"]), ConnectionResetError("r")]
+        with self.assertRaises(MoveOutcomeUnknown):
+            move_uids_strict(imap, [1], "Archive")
+
+    def test_source_has_no_forbidden_calls(self) -> None:
+        import ast
+        import inspect
+        import textwrap
+
+        import icloud_helper.actions as actions_mod
+        import icloud_helper.mcp_server as srv
+
+        funcs = (
+            move_uids_strict,
+            actions_mod._strict_remaining,
+            actions_mod.trash_or_junk_mailboxes,
+            srv.archive_inbox_messages,
+        )
+        banned = {"create", "expunge", "copy", "store", "close", "delete",
+                  "append"}
+        for func in funcs:
+            tree = ast.parse(textwrap.dedent(inspect.getsource(func)))
+            for node in ast.walk(tree):
+                # Only IMAP-connection receivers: results.append is a list.
+                if (isinstance(node, ast.Attribute)
+                        and isinstance(node.value, ast.Name)
+                        and node.value.id.startswith("imap")):
+                    self.assertNotIn(node.attr.lower(), banned, func.__name__)
+                if isinstance(node, ast.Constant) and isinstance(
+                        node.value, str):
+                    self.assertNotIn(
+                        node.value.upper(),
+                        {"COPY", "STORE", "EXPUNGE", "CREATE", "CLOSE",
+                         "DELETE", "APPEND"},
+                        func.__name__,
+                    )
+
+
+class TestHasCapability(unittest.TestCase):
+    """imap_client.has_capability parsing."""
+
+    def _imap(self, ret=None, exc=None) -> MagicMock:
+        imap = MagicMock(spec=imaplib.IMAP4_SSL)
+        if exc:
+            imap.capability.side_effect = exc
+        else:
+            imap.capability.return_value = ret
+        return imap
+
+    def test_bytes_and_case(self) -> None:
+        self.assertTrue(has_capability(self._imap(("OK", [b"IMAP4rev1 move"])), "MOVE"))
+        self.assertTrue(has_capability(self._imap(("OK", ["IMAP4rev1 MOVE"])), "move"))
+
+    def test_absent_no_and_error(self) -> None:
+        self.assertFalse(has_capability(self._imap(("OK", [b"IMAP4rev1 IDLE"])), "MOVE"))
+        self.assertFalse(has_capability(self._imap(("NO", [b"MOVE"])), "MOVE"))
+        self.assertFalse(has_capability(self._imap(exc=imaplib.IMAP4.error("x")), "MOVE"))

@@ -1,5 +1,6 @@
-# icloud-helper remote (read-only) on Unraid, published through the
-# Cloudflare Tunnel you already run there.
+# icloud-helper remote (read-only; optional INBOX to Archive move when
+# allow_remote_inbox_archive is true in config.toml) on Unraid, published
+# through the Cloudflare Tunnel you already run there.
 #
 # The container runs on the default bridge.  Port 8765 is published only on
 # the docker0 gateway (172.17.0.1), so it is not reachable on the LAN.  The

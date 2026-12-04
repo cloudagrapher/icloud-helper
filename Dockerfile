@@ -1,4 +1,5 @@
-# icloud-helper remote MCP server (read-only, Streamable HTTP, GitHub OAuth).
+# icloud-helper remote MCP server (read-only, Streamable HTTP, GitHub OAuth;
+# optional INBOX to Archive move when allow_remote_inbox_archive is true).
 # Build:  docker build -t icloud-helper-remote .
 # Run it with deploy/unraid/compose.yaml, which adds the Tailscale sidecar,
 # volumes and secrets.  Nothing in this image holds a credential.

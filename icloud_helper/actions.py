@@ -19,11 +19,15 @@ from __future__ import annotations
 
 import imaplib
 import logging
+import re
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator, Tuple
+from typing import Iterator, List, NamedTuple, Optional, Set, Tuple
 
 from icloud_helper.disposition import (
+    _encode_mailbox,
+    _LIST_FLAGS_RE,
+    _LIST_MBOX_RE,
     DispositionResult,
     move_to_folder,
     resolve_special_use_mailbox,
@@ -34,6 +38,7 @@ from icloud_helper.flagged import get_uidvalidity
 from icloud_helper.imap_client import (
     connect_and_login,
     select_folder_readwrite,
+    uid_search,
 )
 from icloud_helper.secrets import read_secret
 
@@ -193,4 +198,138 @@ def trash_message(
         action="trash",
         success=result.success,
         detail=result.detail,
+    )
+
+
+def normalise_mailbox(raw: str) -> str:
+    """Casefold a raw (modified UTF-7) mailbox name for comparison.
+
+    Drops ``=`` padding inside ``&...-`` runs: disposition._modified_utf7
+    emits ``&APY=-`` where servers send ``&APY-``, so the two spellings
+    of one name must compare equal.
+    """
+    return re.sub(
+        r"&([^-]*)-", lambda m: "&" + m.group(1).replace("=", "") + "-", raw
+    ).casefold()
+
+
+def trash_or_junk_mailboxes(imap: imaplib.IMAP4_SSL) -> Set[str]:
+    """Return casefolded raw LIST names carrying \\Trash or \\Junk.
+
+    Unlike disposition.resolve_special_use_mailbox this fails closed: a LIST
+    error means the caller cannot tell, so it must refuse.  Names are the
+    server's raw (modified UTF-7) form.
+
+    Raises:
+        ActionsError: On IMAP error, socket error or non-OK LIST.
+    """
+    try:
+        status, data = imap.list('""', "*")
+    except (imaplib.IMAP4.error, OSError) as exc:
+        raise ActionsError(f"special-use LIST failed: {exc}"[:200]) from exc
+    if status != "OK":
+        raise ActionsError(f"special-use LIST returned {status}")
+    names: Set[str] = set()
+    for item in data or []:
+        if item is None:
+            continue
+        line = item.decode("ascii", errors="replace") if isinstance(
+            item, bytes) else str(item)
+        flags = _LIST_FLAGS_RE.search(line)
+        mbox = _LIST_MBOX_RE.search(line)
+        if not flags or not mbox:
+            continue
+        lowered = flags.group(1).lower()
+        if "\\trash" in lowered or "\\junk" in lowered:
+            names.add(normalise_mailbox(mbox.group(1) or mbox.group(2)))
+    return names
+
+
+class MoveOutcomeUnknown(ActionsError):
+    """The connection died mid-MOVE, so what moved cannot be known."""
+
+
+class MoveOutcome(NamedTuple):
+    """Result of move_uids_strict (all lists sorted).
+
+    Attributes:
+        moved: UIDs confirmed gone from the source folder.
+        missing: UIDs that were not in the source folder to begin with.
+        not_moved: UIDs present before the MOVE and still there after it.
+        error: Server text when the MOVE was refused (NO/BAD), else "".
+    """
+
+    moved: List[int]
+    missing: List[int]
+    not_moved: List[int]
+    error: str
+
+
+def _strict_remaining(imap: imaplib.IMAP4_SSL, spec: str) -> Set[int]:
+    """UID SEARCH that fails loudly; used to verify what a MOVE did.
+
+    Raises:
+        MoveOutcomeUnknown: On any IMAP error or non-OK status.
+    """
+    try:
+        status, data = imap.uid("SEARCH", None, f"UID {spec}")  # type: ignore[attr-defined]
+    except (imaplib.IMAP4.error, OSError) as exc:
+        raise MoveOutcomeUnknown(f"post-MOVE check failed: {exc}"[:200]) from exc
+    if status != "OK":
+        raise MoveOutcomeUnknown(f"post-MOVE SEARCH returned {status}")
+    raw = data[0] if data else None
+    if not raw:
+        return set()
+    if isinstance(raw, bytes):
+        raw = raw.decode("ascii", errors="ignore")
+    return {int(p) for p in str(raw).split() if p.isdigit()}
+
+
+def move_uids_strict(
+    imap: imaplib.IMAP4_SSL,
+    uids: List[int],
+    dest: str,
+) -> MoveOutcome:
+    """Move ``uids`` with one RFC 6851 ``UID MOVE``; no fallback of any kind.
+
+    Issues only ``UID SEARCH`` and one ``UID MOVE``.  Never CREATE, COPY,
+    STORE or EXPUNGE.  The caller must have checked the MOVE capability.
+    What actually moved is taken from a second strict SEARCH after the MOVE.
+
+    Args:
+        imap: Connection with the source folder selected read-write.
+        uids: Requested UIDs.
+        dest: Destination mailbox name (plain, unquoted).
+
+    Returns:
+        MoveOutcome(moved, missing, not_moved, error).
+
+    Raises:
+        MoveOutcomeUnknown: If the connection aborted during the MOVE.
+    """
+    wanted = set(uids)
+    spec = ",".join(str(u) for u in sorted(wanted))
+    present = set(uid_search(imap, f"UID {spec}")) & wanted
+    missing = sorted(wanted - present)
+    if not present:
+        return MoveOutcome([], missing, [], "")
+    error = ""
+    try:
+        status, data = imap.uid(
+            "MOVE",
+            ",".join(str(u) for u in sorted(present)),
+            _encode_mailbox(dest),
+        )
+        if status != "OK":
+            error = f"UID MOVE refused: {data!r}"[:200]
+    except (imaplib.IMAP4.abort, OSError) as exc:
+        # abort, TimeoutError, ConnectionResetError, ssl.SSLError
+        raise MoveOutcomeUnknown(
+            f"outcome unknown after MOVE: {type(exc).__name__}: {exc}"[:200]
+        ) from exc
+    except imaplib.IMAP4.error as exc:
+        error = f"UID MOVE failed: {exc}"[:200]
+    moved = present - _strict_remaining(imap, spec)
+    return MoveOutcome(
+        sorted(moved), missing, sorted(present - moved), error
     )
