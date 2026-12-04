@@ -30,9 +30,9 @@ import tomllib  # pylint: disable=import-error  # stdlib since 3.11; runs under 
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Annotated, Dict, List, Optional
 
-from pydantic import StrictInt
+from pydantic import Field, StrictBool, StrictInt
 from mcp.server.fastmcp import FastMCP  # pylint: disable=import-error  # requires Python >=3.10; runs under .venv-mcp
 
 from icloud_helper import attachments as _attachments
@@ -51,6 +51,7 @@ from icloud_helper.unsubscribe import (
     unsubscribe_one_click,
 )
 from icloud_helper import actions as _actions
+from icloud_helper.disposition import resolve_special_use_mailbox
 from icloud_helper.actions import ActionsError, MoveOutcomeUnknown
 from icloud_helper import read_surface
 from icloud_helper.auth import check_sender_auth, extract_auth_signals
@@ -2388,12 +2389,13 @@ def _archive_audit(
 
 
 def _archive_refusal_audit(
-    uid_list: List[int], uidvalidity: int, dest: str, reason: str
+    uid_list: List[int], uidvalidity: int, dest: str, reason: str,
+    result: str = "refused",
 ) -> None:
-    """Audit a refused archive call with the requested UIDs and reason."""
+    """Audit a refused (or about-to-run) archive call with UIDs and reason."""
     try:
         _archive_audit(
-            0, uidvalidity, dest, "refused",
+            0, uidvalidity, dest, result,
             detail=(
                 f"uids={','.join(map(str, uid_list))} folder={_ARCHIVE_SOURCE} "
                 f"uidvalidity={uidvalidity} reason={reason}"
@@ -2406,9 +2408,12 @@ def _archive_refusal_audit(
 # Deliberately NOT decorated with @mcp.tool(): registered only by
 # remote_server.build_server when allow_remote_inbox_archive is true.
 def archive_inbox_messages(  # pylint: disable=too-many-return-statements,too-many-locals,too-many-branches,too-many-statements
-    uids: List[StrictInt],
-    uidvalidity: StrictInt,
-    confirm: bool = False,
+    uids: Annotated[
+        List[Annotated[StrictInt, Field(ge=1, le=0xFFFFFFFF)]],
+        Field(min_length=1, max_length=50),
+    ],
+    uidvalidity: Annotated[StrictInt, Field(ge=1, le=0xFFFFFFFF)],
+    confirm: StrictBool = False,
 ) -> dict:
     """Move INBOX messages to the Archive folder (MOVE only, no delete).
 
@@ -2430,7 +2435,10 @@ def archive_inbox_messages(  # pylint: disable=too-many-return-statements,too-ma
         warnings; or an error dict.
     """
     dest = _config.actions.archive_folder
-    if dest.upper() == _ARCHIVE_SOURCE or dest == _config.actions.trash_folder:
+    if dest.casefold() in (
+        _ARCHIVE_SOURCE.casefold(),
+        _config.actions.trash_folder.casefold(),
+    ):
         return {
             "error": "invalid_destination",
             "detail": "archive_folder must not be INBOX or the trash folder",
@@ -2494,6 +2502,19 @@ def archive_inbox_messages(  # pylint: disable=too-many-return-statements,too-ma
                         "error": "move_unsupported",
                         "detail": "server does not advertise MOVE; refusing",
                     }
+                for flag in (r"\Trash", r"\Junk"):
+                    special = resolve_special_use_mailbox(imap_rw, flag, "")
+                    if special and special.casefold() == dest.casefold():
+                        _archive_refusal_audit(
+                            uid_list, uidvalidity, dest, "invalid_destination"
+                        )
+                        return {
+                            "error": "invalid_destination",
+                            "detail": f"archive_folder is the server's {flag} mailbox",
+                        }
+                _archive_refusal_audit(
+                    uid_list, uidvalidity, dest, "attempt", result="attempt"
+                )
                 try:
                     outcome = _actions.move_uids_strict(
                         imap_rw, uid_list, dest

@@ -263,7 +263,7 @@ def _strict_remaining(imap: imaplib.IMAP4_SSL, spec: str) -> Set[int]:
     """
     try:
         status, data = imap.uid("SEARCH", None, f"UID {spec}")  # type: ignore[attr-defined]
-    except imaplib.IMAP4.error as exc:
+    except (imaplib.IMAP4.error, OSError) as exc:
         raise MoveOutcomeUnknown(f"post-MOVE check failed: {exc}"[:200]) from exc
     if status != "OK":
         raise MoveOutcomeUnknown(f"post-MOVE SEARCH returned {status}")
@@ -316,8 +316,11 @@ def move_uids_strict(
             ranges = _copyuid_ranges(imap, data)
         else:
             error = f"UID MOVE refused: {data!r}"[:200]
-    except imaplib.IMAP4.abort as exc:
-        raise MoveOutcomeUnknown(f"connection lost during MOVE: {exc}"[:200]) from exc
+    except (imaplib.IMAP4.abort, OSError, ValueError) as exc:
+        # abort, TimeoutError, ConnectionResetError, ssl.SSLError, bad COPYUID
+        raise MoveOutcomeUnknown(
+            f"outcome unknown after MOVE: {type(exc).__name__}: {exc}"[:200]
+        ) from exc
     except imaplib.IMAP4.error as exc:
         error = f"UID MOVE failed: {exc}"[:200]
     if ranges is not None:

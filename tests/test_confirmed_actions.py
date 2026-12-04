@@ -1063,6 +1063,12 @@ def _archive_imap(search=b"101 102", move=("OK", [b"done"]), caps=b"IMAP4rev1 MO
     return imap
 
 
+def _final(audit):
+    """Audit calls excluding the pre-MOVE attempt row."""
+    return [c for c in audit.call_args_list
+            if c.kwargs["result"] != "attempt"]
+
+
 def _run_archive(imap, uids=(101, 102), uv=12345, live_uv=12345, confirm=True,
                  flag=True, **cfg_kw):
     """Call archive_inbox_messages; return (result, session mock, audit mock)."""
@@ -1137,8 +1143,11 @@ class TestArchiveInboxMessages:
                       if c.args[0] == "MOVE"]
         assert len(move_calls) == 1
         assert move_calls[0].args == ("MOVE", "101,102", '"Archive"')
-        assert audit.call_count == 2
-        kw = audit.call_args_list[0].kwargs
+        assert audit.call_args_list[0].kwargs["result"] == "attempt"
+        assert "uids=101,102" in audit.call_args_list[0].kwargs["detail"]
+        assert len(_final(audit)) == 2
+        imap.close.assert_not_called()
+        kw = _final(audit)[0].kwargs
         assert kw["method"] == "remote-archive"
         assert kw["result"] == "success"
         assert kw["detail"] == "uid=101 folder=INBOX uidvalidity=12345"
@@ -1148,7 +1157,7 @@ class TestArchiveInboxMessages:
         result, _, audit = _run_archive(imap)
         assert [r["status"] for r in result["results"]] == [
             "moved", "not_found"]
-        assert audit.call_args_list[1].kwargs["result"] == "not_found"
+        assert _final(audit)[1].kwargs["result"] == "not_found"
         move = [c for c in imap.uid.call_args_list if c.args[0] == "MOVE"][0]
         assert move.args[1] == "101"
 
@@ -1156,8 +1165,7 @@ class TestArchiveInboxMessages:
         imap = _archive_imap(move=("NO", [b"nope"]))
         result, _, audit = _run_archive(imap)
         assert [r["status"] for r in result["results"]] == ["error", "error"]
-        assert all(c.kwargs["result"] == "error"
-                   for c in audit.call_args_list)
+        assert all(c.kwargs["result"] == "error" for c in _final(audit))
 
     def test_move_no_but_some_moved_is_split(self) -> None:
         imap = _archive_imap(move=("NO", [b"partial"]))
@@ -1195,14 +1203,41 @@ class TestArchiveInboxMessages:
         imap = _archive_imap(move_raises=imaplib.IMAP4.error("BAD parse"))
         result, _, audit = _run_archive(imap)
         assert [r["status"] for r in result["results"]] == ["error", "error"]
-        assert audit.call_count == 2
+        assert len(_final(audit)) == 2
 
     def test_move_abort_is_audited_unknown(self) -> None:
         imap = _archive_imap(move_raises=imaplib.IMAP4.abort("socket"))
         result, _, audit = _run_archive(imap)
         assert [r["status"] for r in result["results"]] == ["unknown", "unknown"]
-        assert [c.kwargs["result"] for c in audit.call_args_list] == [
+        assert [c.kwargs["result"] for c in _final(audit)] == [
             "unknown", "unknown"]
+
+    def test_oserror_during_move_is_unknown(self) -> None:
+        imap = _archive_imap(move_raises=TimeoutError("slow"))
+        result, _, audit = _run_archive(imap)
+        assert [r["status"] for r in result["results"]] == ["unknown", "unknown"]
+        assert [c.kwargs["result"] for c in _final(audit)] == [
+            "unknown", "unknown"]
+
+    def test_malformed_copyuid_is_unknown(self) -> None:
+        imap = _archive_imap(move=("OK", [b"[COPYUID 9 1::2 1] x"]))
+        result, _, _ = _run_archive(imap, uids=(101,))
+        assert result["results"][0]["status"] == "unknown"
+
+    def test_lowercase_trash_destination_refused(self) -> None:
+        result, sess, _ = _run_archive(
+            _archive_imap(), archive_folder="deleted messages")
+        assert result["error"] == "invalid_destination"
+        sess.assert_not_called()
+
+    def test_special_use_junk_destination_refused(self) -> None:
+        imap = _archive_imap()
+        imap.list.return_value = (
+            "OK", [b'(\\HasNoChildren \\Junk) "/" "Archive"'])
+        result, _, audit = _run_archive(imap)
+        assert result["error"] == "invalid_destination"
+        assert "MOVE" not in [c.args[0] for c in imap.uid.call_args_list]
+        assert audit.call_args.kwargs["result"] == "refused"
 
     def test_audit_failure_does_not_raise(self) -> None:
         imap = _archive_imap()

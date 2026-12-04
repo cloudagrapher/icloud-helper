@@ -126,6 +126,31 @@ def test_archive_tool_rejects_non_strict_uids_via_fastmcp(monkeypatch, bad_uids)
     assert result.is_error or "error" in payload
 
 
+@pytest.mark.parametrize("field,value", [
+    ("confirm", "true"), ("confirm", "yes"), ("confirm", 1),
+    ("uidvalidity", 0), ("uidvalidity", True), ("uids", []),
+    ("uids", list(range(1, 52))),
+])
+def test_archive_tool_schema_rejects_loose_values(monkeypatch, field, value):
+    from fastmcp import Client
+
+    from icloud_helper import actions
+
+    server = _server_with_archive_flag(monkeypatch, True)
+    args = {"uids": [1], "uidvalidity": 1, "confirm": True}
+    args[field] = value
+
+    async def _call():
+        async with Client(server) as client:
+            return await client.call_tool(
+                rs.ARCHIVE_TOOL, args, raise_on_error=False)
+
+    with patch.object(actions, "open_readwrite_session") as sess:
+        result = asyncio.run(_call())
+    sess.assert_not_called()
+    assert result.is_error
+
+
 def test_remote_get_attachment_has_no_save_to():
     server = rs.build_server()
     tools = {t.name: t for t in asyncio.run(server.list_tools())}

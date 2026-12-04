@@ -430,6 +430,18 @@ class TestMoveUidsStrict(unittest.TestCase):
                 with self.assertRaises(MoveOutcomeUnknown):
                     move_uids_strict(imap, [1], "Archive")
 
+    def test_oserror_and_malformed_copyuid_are_unknown(self) -> None:
+        for second in (TimeoutError("t"), ("OK", [b"[COPYUID 9 1::2 1] x"])):
+            imap = _make_imap()
+            imap.uid.side_effect = [("OK", [b"1"]), second]
+            with self.assertRaises(MoveOutcomeUnknown):
+                move_uids_strict(imap, [1], "Archive")
+        imap = _make_imap()
+        imap.uid.side_effect = [
+            ("OK", [b"1"]), ("NO", [b"x"]), ConnectionResetError("r")]
+        with self.assertRaises(MoveOutcomeUnknown):
+            move_uids_strict(imap, [1], "Archive")
+
     def test_copyuid_reversed_and_huge_ranges(self) -> None:
         imap = _make_imap()
         imap.uid.side_effect = [
@@ -452,13 +464,13 @@ class TestMoveUidsStrict(unittest.TestCase):
         import textwrap
 
         tree = ast.parse(textwrap.dedent(inspect.getsource(move_uids_strict)))
-        banned = {"create", "expunge", "copy", "store"}
+        banned = {"create", "expunge", "copy", "store", "close"}
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute):
                 self.assertNotIn(node.attr.lower(), banned)
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 self.assertNotIn(
-                    node.value.upper(), {"COPY", "STORE", "EXPUNGE", "CREATE"}
+                    node.value.upper(), {"COPY", "STORE", "EXPUNGE", "CREATE", "CLOSE"}
                 )
 
 
