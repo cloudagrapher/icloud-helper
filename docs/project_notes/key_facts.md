@@ -43,6 +43,7 @@ Non-sensitive project configuration and constants. **No secret values here** —
 - 5 tools: `list_messages`, `get_message_body`, `list_flagged_messages`, `find_unsubscribe_links`, `get_attachment` (no `save_to`). Read-only guard on (`ICLOUD_HELPER_READ_ONLY=1`).
 - Env: `ICLOUD_HELPER_PUBLIC_URL`, `_GITHUB_CLIENT_ID`, `_GITHUB_CLIENT_SECRET_FILE`, `_ALLOWED_GITHUB_LOGIN`, `_ALLOWED_GITHUB_ID`, `_JWT_KEY_FILE`, `_ALLOW_CLAUDE_CODE`, `_HOST`/`_PORT`/`_PATH`; `FASTMCP_HOME` for OAuth state. Secrets by file only.
 - Deploy files (ADR-019, Cloudflare Tunnel, no VPS): `deploy/unraid/compose.yaml`, `deploy/cloudflare/waf-rules.txt`, `deploy/README.md` (setup + kill switch).
+- Tunnel service URL: `http://172.17.0.1:8765` (docker0 gateway; port published only there, not on the LAN).
 
 ## Automation
 

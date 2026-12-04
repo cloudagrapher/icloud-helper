@@ -5,6 +5,12 @@ Brief log of work completed. No external ticket system — dates + summaries. Ne
 ### Week of 2026-11-30
 
 **Completed:**
+- 2026-12-04: **Tunnel 502 fixed, branch `deploy-docker0-publish`.** The 502
+  was the tunnel route pointing at the LAN IP 192.168.50.18:8765; fixed by
+  routing to 172.17.0.1:8765. Compose now publishes 8765 on the docker0
+  gateway only (`network_mode: bridge`), external `tunnel` network and
+  `TUNNEL_NETWORK` removed; README and ADR-019 updated. Status: deployed on
+  Unraid, PR open.
 - 2026-12-04: **Deploy via the existing Cloudflare Tunnel (ADR-019), branch
   `deploy-cloudflare-tunnel`.** Dropped the VPS, Caddy and Tailscale sidecar;
   compose now joins cloudflared's Docker network with no published ports; the
