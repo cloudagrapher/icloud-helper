@@ -2,6 +2,12 @@
 
 Chronological log of bugs and their fixes. Keep entries brief. Newest at top.
 
+### 2026-12-04 - Cloudflare Tunnel returns 502 for the remote MCP hostname (FIXED)
+- **Issue**: requests to the public hostname got a 502 from Cloudflare after deploying icloud-helper on Unraid.
+- **Root Cause**: the tunnel route pointed at the LAN IP 192.168.50.18:8765, where nothing listens. cloudflared is on the default bridge (no DNS, so `icloud-helper:8765` can't resolve either), and container IPs change on recreate.
+- **Solution**: publish the port only on the docker0 gateway (`ports: ["172.17.0.1:8765:8765"]`, `network_mode: bridge`) and route the tunnel to `http://172.17.0.1:8765`. Dropped the external `tunnel` network and `TUNNEL_NETWORK`.
+- **Prevention**: on the default bridge, route to the fixed gateway address, never a LAN IP, container name or container IP. See ADR-019.
+
 ### 2026-07-01 - `classify_landing_page` mislabeled JS-SPA/bot-hostile unsubscribe pages as `dead_end` (FIXED)
 - **Issue**: live testing of `probe_unsubscribe_link` (ADR-016) against real senders found landing pages that fetch fine (HTTP 200) but render their real content client-side via JS. Example: Nextdoor's unsubscribe page returned `page_text_excerpt` of just `"Nextdoor"` — no forms, no confirmation phrases — because the server HTML is an empty React-style shell. This was classified `dead_end`, which is misleading: the page isn't dead, we just can't see its content without executing JS. Related: some bot-hostile endpoints (e.g. Golfshot's tracker) refuse non-browser requests outright, which surfaces as a fetch failure rather than a classification issue.
 - **Root Cause**: `classify_landing_page` and `probe_unsubscribe_link` only ever see server-rendered HTML (`html.parser`, stdlib-only, no JS execution by design — see ADR-016). A JS-SPA page's server response is a near-empty bundle-loader shell, which fell through every existing signal check straight to the `dead_end` fallback, conflating "genuinely nothing here / error" with "fetched OK but unrenderable without a browser." A GET against such an endpoint may well have already completed the unsubscribe server-side; the classifier just can't verify it from the HTML.

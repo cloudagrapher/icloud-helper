@@ -9,7 +9,7 @@ tools only: `list_messages`, `get_message_body`, `list_flagged_messages`,
 ADR-019.
 
 ```
-claude.ai ──https──> Cloudflare edge ──tunnel──> cloudflared on Unraid ──docker network──> icloud-helper:8765
+claude.ai ──https──> Cloudflare edge ──tunnel──> cloudflared on Unraid ──docker0──> 172.17.0.1:8765 (icloud-helper)
                      WAF: /mcp, /token, /register, /.well-known/*: Anthropic IPs only
                           /authorize, /auth/callback, /consent: open (your browser)
                           anything else: blocked
@@ -50,16 +50,31 @@ fastmcp/                 empty; encrypted OAuth client and token state
 - Use a separate iCloud app-specific password for this host, so revoking it
   doesn't touch the Mac.
 
-## 3. Find the tunnel's Docker network
+## 3. Networking
+
+The container runs with `network_mode: bridge` and publishes port 8765 only on
+the docker0 gateway address: `ports: ["172.17.0.1:8765:8765"]`.  The port is
+not exposed on the LAN.  There is no external Docker network and no
+`TUNNEL_NETWORK` setting.
+
+Why not a container name or a LAN address:
+
+- The Unraid cloudflared container is on the default bridge, which has no
+  DNS, so `http://icloud-helper:8765` does not resolve.
+- Container IPs on the bridge change when a container is recreated.
+- 172.17.0.1 is the fixed docker0 gateway, reachable from any container on
+  the default bridge.  docker-proxy binds to it again whenever icloud-helper
+  starts.
+
+Check the gateway address on your host before starting:
 
 ```
-docker inspect <cloudflared-container> --format '{{json .NetworkSettings.Networks}}'
+docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'
 ```
 
-Set `TUNNEL_NETWORK` to that network's name (in a `.env` next to
-`compose.yaml`, or replace the placeholder).  If the network is `host`,
-cloudflared can't resolve container names: drop the `networks:` blocks, add
-`ports: ["127.0.0.1:8765:8765"]`, and point the tunnel at
+If cloudflared runs with host networking instead, docker0 is a host interface,
+so the same `http://172.17.0.1:8765` service URL works.  Alternatively publish
+`ports: ["127.0.0.1:8765:8765"]` and point the tunnel at
 `http://localhost:8765` in step 5.
 
 ## 4. Start it
@@ -78,7 +93,8 @@ GitHub login <you>`.
 
 In Cloudflare Zero Trust, open the existing tunnel's configuration and add a
 public hostname: `<mcp.your-domain.example>` to service
-`http://icloud-helper:8765`.  Cloudflare creates the DNS record.
+`http://172.17.0.1:8765`.  Cloudflare creates the DNS record.  Do not use the
+Unraid LAN IP: the port is not published there, so the tunnel returns 502.
 
 ## 6. WAF rules
 

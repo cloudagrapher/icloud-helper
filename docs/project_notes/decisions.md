@@ -220,7 +220,9 @@ ADRs for icloud-helper. Newest considerations appended; keep all entries.
 - Stefan already runs a Cloudflare Tunnel from Unraid, which gives the same property (no inbound port) with one fewer server.
 
 **Decision:**
-- Drop the VPS, Caddy and the Tailscale sidecar. icloud-helper joins the Docker network of the existing cloudflared container; the tunnel gets a public hostname pointing at `http://icloud-helper:8765`.
+- Drop the VPS, Caddy and the Tailscale sidecar. icloud-helper runs with `network_mode: bridge` and publishes port 8765 only on the docker0 gateway (`172.17.0.1:8765:8765`), so it is not exposed on the LAN. The tunnel gets a public hostname pointing at `http://172.17.0.1:8765`. No external Docker network, no `TUNNEL_NETWORK`.
+- Why 172.17.0.1: the Unraid cloudflared container is on the default bridge, which has no DNS, and container IPs change on recreate. 172.17.0.1 is the fixed gateway, and docker-proxy binds to it again whenever icloud-helper starts. (Revised 2026-12-04; the first version joined cloudflared's network and used `http://icloud-helper:8765`.)
+- If cloudflared uses host networking, `http://172.17.0.1:8765` still works (docker0 is a host interface), or publish on `127.0.0.1` and use `http://localhost:8765`.
 - The Anthropic IP allowlist and path restrictions move from Caddy to two Cloudflare WAF custom rules (`deploy/cloudflare/waf-rules.txt`).
 - Application code is unchanged: the tool allowlist, read-only guard and single-account GitHub OAuth gate from ADR-018 still apply.
 

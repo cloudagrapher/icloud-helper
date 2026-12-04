@@ -1,10 +1,10 @@
 # icloud-helper remote (read-only) on Unraid, published through the
 # Cloudflare Tunnel you already run there.
 #
-# No host ports are published.  The container joins the Docker network your
-# cloudflared container is on, and the tunnel's public hostname points at
-# http://icloud-helper:8765.  If cloudflared runs with host networking
-# instead, see deploy/README.md.
+# The container runs on the default bridge.  Port 8765 is published only on
+# the docker0 gateway (172.17.0.1), so it is not reachable on the LAN.  The
+# tunnel's public hostname points at http://172.17.0.1:8765.  If cloudflared
+# runs with host networking instead, see deploy/README.md.
 #
 # Every value in angle brackets is a placeholder.  Secrets live in files under
 # ${APPDATA}/secrets*; nothing secret goes in this file or in environment
@@ -20,6 +20,7 @@ services:
     image: icloud-helper-remote:local
     container_name: icloud-helper
     restart: unless-stopped
+    network_mode: bridge
     read_only: true
     tmpfs:
       - /tmp:size=64m,mode=1777
@@ -27,10 +28,9 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    expose:
-      - "8765"
-    networks:
-      - tunnel
+    # docker0 gateway only: not on the LAN; tunnel service http://172.17.0.1:8765.
+    ports:
+      - "172.17.0.1:8765:8765"
     environment:
       ICLOUD_HELPER_PUBLIC_URL: https://<mcp.your-domain.example>
       ICLOUD_HELPER_GITHUB_CLIENT_ID: <github-oauth-app-client-id>
@@ -54,12 +54,6 @@ services:
     secrets:
       - github_client_secret
       - jwt_signing_key
-
-networks:
-  tunnel:
-    external: true
-    # The Docker network your cloudflared container is attached to.
-    name: ${TUNNEL_NETWORK:-<cloudflared-docker-network>}
 
 secrets:
   github_client_secret:
