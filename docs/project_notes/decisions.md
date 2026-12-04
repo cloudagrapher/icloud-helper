@@ -231,3 +231,23 @@ ADRs for icloud-helper. Newest considerations appended; keep all entries.
 - ❌ Cloudflare terminates TLS, so mail content passes through Cloudflare in transit (with Caddy it terminated on Stefan's VPS).
 - ❌ Zone-wide Cloudflare settings (rate limits, Bot Fight Mode) can affect Claude's few egress IPs; check them for this hostname.
 - ❌ Cloudflare's ~100 s proxy timeout is lower than Claude's 300 s tool-call limit.
+
+### ADR-020: Remote INBOX to Archive move, behind its own flag (2026-12-04)
+
+**Context:**
+- ADR-018 made the remote server read-only. Archiving a handled INBOX message still needs the local stdio server.
+- The only way to do a remote archive without new tooling is a mailbox write, so the first remote write path has to be as narrow as possible.
+
+**Decision:**
+- New tool `archive_inbox_messages(uids, uidvalidity, confirm)`, registered on the remote server only when `allow_remote_inbox_archive = true` in `config.toml` (default false). It is not registered on the stdio server, where `move_messages` already covers this.
+- Source is hardcoded to INBOX and destination is the configured `archive_folder`. Neither is a parameter. The tool refuses if the archive folder is INBOX or the trash folder.
+- The flag is independent of `allow_confirmed_actions` and `dry_run`. Each call also needs `confirm=true` and the non-zero INBOX uidvalidity; a mismatch refuses the call.
+- `readonly_guard` stays on. A named, ContextVar-scoped exemption (`exempt(INBOX_ARCHIVE_MOVE)`) lets `select_folder_readwrite` open INBOX only, only inside the tool. Other folders, one-click egress and SMTP stay refused inside the block.
+- IMAP is MOVE only (RFC 6851), one `UID MOVE` per call. If the server does not advertise MOVE the call is refused. No CREATE, COPY, STORE or EXPUNGE is ever sent. A COPY+\Deleted fallback would need an EXPUNGE to finish, and a plain EXPUNGE removes every other \Deleted message in INBOX, not just ours.
+- Limits: at most `max_moves_per_run` UIDs per call (whole call rejected above that). Every live UID writes an audit row (`method=remote-archive`).
+
+**Consequences:**
+- ✅ Narrow blast radius: messages can only go INBOX to Archive, and a mistaken move is reversible by hand.
+- ✅ Kill switch: set the flag false and restart the container.
+- ❌ First remote write path. ADR-018's "no write path reachable" no longer holds while the flag is on; the startup log says so with a WARNING.
+- ❌ The read-only guard now has one exception to keep tested (`test_remote_server.py`).

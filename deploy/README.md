@@ -1,12 +1,18 @@
-# Remote read-only deployment (Unraid + Cloudflare Tunnel)
+# Remote deployment (read-only by default) (Unraid + Cloudflare Tunnel)
 
 This runs `icloud_helper.remote_server` on Unraid so claude.ai can use
 icloud-helper as a custom connector, published through the Cloudflare Tunnel
 that already runs on Unraid.  The local stdio server (`icloud_helper.mcp_server`,
-ADR-013) is unchanged and keeps every tool.  The remote one exposes five read
-tools only: `list_messages`, `get_message_body`, `list_flagged_messages`,
+ADR-013) is unchanged and keeps every tool.  The remote one is read-only and
+exposes five tools: `list_messages`, `get_message_body`, `list_flagged_messages`,
 `find_unsubscribe_links` and `get_attachment` (no `save_to`).  See ADR-018 and
 ADR-019.
+
+An optional sixth tool, `archive_inbox_messages`, moves INBOX mail to Archive
+(IMAP MOVE only, never delete).  It is registered only when
+`allow_remote_inbox_archive = true` in the remote `config.toml`; the default is
+`false`.  To turn it off again, set the flag to `false` and restart the
+container.  See ADR-020.
 
 ```
 claude.ai ──https──> Cloudflare edge ──tunnel──> cloudflared on Unraid ──docker0──> 172.17.0.1:8765 (icloud-helper)
@@ -36,7 +42,9 @@ Under `/mnt/user/appdata/icloud-helper` (or set `APPDATA`):
 
 ```
 config.toml              remote copy, with allow_confirmed_actions = false
-                         and allow_delete = false (defence in depth)
+                         and allow_delete = false (defence in depth);
+                         allow_remote_inbox_archive = false unless you
+                         want the archive tool
 policy.toml              copy of the local one
 secrets/                 icloud_email, icloud_app_password  (mode 600)
 secrets-runtime/         github_client_secret, jwt_signing_key
@@ -87,7 +95,9 @@ docker compose logs -f icloud-helper
 ```
 
 The log line should read `icloud-helper remote: read-only, 5 tools, allowed
-GitHub login <you>`.
+GitHub login <you>`.  With `allow_remote_inbox_archive = true` it reads
+`icloud-helper remote: read-only + INBOX to Archive move, 6 tools, ...` and a
+WARNING line precedes it.
 
 ## 5. Tunnel route
 

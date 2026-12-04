@@ -5,6 +5,14 @@ Brief log of work completed. No external ticket system — dates + summaries. Ne
 ### Week of 2026-11-30
 
 **Completed:**
+- 2026-12-04: **Remote INBOX to Archive move (ADR-020), branch
+  `remote-inbox-archive`.** Added `archive_inbox_messages` (MOVE only, INBOX to
+  configured archive folder), registered on the remote server only when
+  `allow_remote_inbox_archive = true` (default false). New
+  `readonly_guard.exempt(INBOX_ARCHIVE_MOVE)` scoped exemption for the INBOX
+  read-write SELECT, `imap_client.has_capability`,
+  `actions.move_uids_strict`, per-UID audit rows, tests across 7 files. Not
+  deployed.
 - 2026-12-04: **Tunnel 502 fixed, branch `deploy-docker0-publish`.** The 502
   was the tunnel route pointing at the LAN IP 192.168.50.18:8765; fixed by
   routing to 172.17.0.1:8765. Compose now publishes 8765 on the docker0
