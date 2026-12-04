@@ -265,42 +265,6 @@ class MoveOutcome(NamedTuple):
     error: str
 
 
-_COPYUID_RE = re.compile(rb"COPYUID\s+\d+\s+([\d:,]+)\s+[\d:,]+", re.I)
-
-
-def _uid_ranges(text: bytes) -> List[Tuple[int, int]]:
-    """Parse an IMAP UID set such as ``b"5:7,9"`` into (min, max) pairs.
-
-    Ranges may be written in either order (RFC 3501 allows ``7:5``) and are
-    never expanded, so ``1:4294967295`` costs nothing.
-    """
-    out: List[Tuple[int, int]] = []
-    for part in text.decode("ascii").split(","):
-        lo, _, hi = part.partition(":")
-        first, second = int(lo), int(hi or lo)
-        out.append((min(first, second), max(first, second)))
-    return out
-
-
-def _copyuid_ranges(
-    imap: imaplib.IMAP4_SSL, data: object
-) -> Optional[List[Tuple[int, int]]]:
-    """Return source UID ranges from a COPYUID response code, or None."""
-    chunks: List[bytes] = [d for d in (data or []) if isinstance(d, bytes)]  # type: ignore[union-attr]
-    try:
-        _typ, extra = imap.response("OK")
-        if isinstance(extra, (list, tuple)):
-            chunks.extend(d for d in extra if isinstance(d, bytes))
-    except (imaplib.IMAP4.error, AttributeError, ValueError):
-        pass
-    found: List[Tuple[int, int]] = []
-    for chunk in chunks:
-        match = _COPYUID_RE.search(chunk)
-        if match:
-            found.extend(_uid_ranges(match.group(1)))
-    return found or None
-
-
 def _strict_remaining(imap: imaplib.IMAP4_SSL, spec: str) -> Set[int]:
     """UID SEARCH that fails loudly; used to verify what a MOVE did.
 
@@ -330,8 +294,7 @@ def move_uids_strict(
 
     Issues only ``UID SEARCH`` and one ``UID MOVE``.  Never CREATE, COPY,
     STORE or EXPUNGE.  The caller must have checked the MOVE capability.
-    What actually moved is taken from the COPYUID response code when the
-    server sends one, otherwise from a second read-only SEARCH.
+    What actually moved is taken from a second strict SEARCH after the MOVE.
 
     Args:
         imap: Connection with the source folder selected read-write.
@@ -351,28 +314,22 @@ def move_uids_strict(
     if not present:
         return MoveOutcome([], missing, [], "")
     error = ""
-    ranges: Optional[List[Tuple[int, int]]] = None
     try:
         status, data = imap.uid(
             "MOVE",
             ",".join(str(u) for u in sorted(present)),
             _encode_mailbox(dest),
         )
-        if status == "OK":
-            ranges = _copyuid_ranges(imap, data)
-        else:
+        if status != "OK":
             error = f"UID MOVE refused: {data!r}"[:200]
-    except (imaplib.IMAP4.abort, OSError, ValueError) as exc:
-        # abort, TimeoutError, ConnectionResetError, ssl.SSLError, bad COPYUID
+    except (imaplib.IMAP4.abort, OSError) as exc:
+        # abort, TimeoutError, ConnectionResetError, ssl.SSLError
         raise MoveOutcomeUnknown(
             f"outcome unknown after MOVE: {type(exc).__name__}: {exc}"[:200]
         ) from exc
     except imaplib.IMAP4.error as exc:
         error = f"UID MOVE failed: {exc}"[:200]
-    if ranges is not None:
-        moved = {u for u in present if any(lo <= u <= hi for lo, hi in ranges)}
-    else:
-        moved = present - _strict_remaining(imap, spec)
+    moved = present - _strict_remaining(imap, spec)
     return MoveOutcome(
         sorted(moved), missing, sorted(present - moved), error
     )

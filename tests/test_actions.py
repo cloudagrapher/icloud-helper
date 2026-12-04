@@ -430,48 +430,49 @@ class TestMoveUidsStrict(unittest.TestCase):
                 with self.assertRaises(MoveOutcomeUnknown):
                     move_uids_strict(imap, [1], "Archive")
 
-    def test_oserror_and_malformed_copyuid_are_unknown(self) -> None:
-        for second in (TimeoutError("t"), ("OK", [b"[COPYUID 9 1::2 1] x"])):
-            imap = _make_imap()
-            imap.uid.side_effect = [("OK", [b"1"]), second]
-            with self.assertRaises(MoveOutcomeUnknown):
-                move_uids_strict(imap, [1], "Archive")
+    def test_oserror_is_unknown(self) -> None:
+        imap = _make_imap()
+        imap.uid.side_effect = [("OK", [b"1"]), TimeoutError("t")]
+        with self.assertRaises(MoveOutcomeUnknown):
+            move_uids_strict(imap, [1], "Archive")
         imap = _make_imap()
         imap.uid.side_effect = [
             ("OK", [b"1"]), ("NO", [b"x"]), ConnectionResetError("r")]
         with self.assertRaises(MoveOutcomeUnknown):
             move_uids_strict(imap, [1], "Archive")
 
-    def test_copyuid_reversed_and_huge_ranges(self) -> None:
-        imap = _make_imap()
-        imap.uid.side_effect = [
-            ("OK", [b"101 102 103"]),
-            ("OK", [b"[COPYUID 9 102:101,1:4294967295 5:6,1:4294967295] ok"]),
-        ]
-        out = move_uids_strict(imap, [101, 102, 103], "Archive")
-        self.assertEqual(out.moved, [101, 102, 103])
-        imap = _make_imap()
-        imap.uid.side_effect = [
-            ("OK", [b"101 102 103"]),
-            ("OK", [b"[COPYUID 9 102:101 5:6] ok"]),
-        ]
-        out = move_uids_strict(imap, [101, 102, 103], "Archive")
-        self.assertEqual((out.moved, out.not_moved), ([101, 102], [103]))
-
     def test_source_has_no_forbidden_calls(self) -> None:
         import ast
         import inspect
         import textwrap
 
-        tree = ast.parse(textwrap.dedent(inspect.getsource(move_uids_strict)))
-        banned = {"create", "expunge", "copy", "store", "close"}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute):
-                self.assertNotIn(node.attr.lower(), banned)
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                self.assertNotIn(
-                    node.value.upper(), {"COPY", "STORE", "EXPUNGE", "CREATE", "CLOSE"}
-                )
+        import icloud_helper.actions as actions_mod
+        import icloud_helper.mcp_server as srv
+
+        funcs = (
+            move_uids_strict,
+            actions_mod._strict_remaining,
+            actions_mod.trash_or_junk_mailboxes,
+            srv.archive_inbox_messages,
+        )
+        banned = {"create", "expunge", "copy", "store", "close", "delete",
+                  "append"}
+        for func in funcs:
+            tree = ast.parse(textwrap.dedent(inspect.getsource(func)))
+            for node in ast.walk(tree):
+                # Only IMAP-connection receivers: results.append is a list.
+                if (isinstance(node, ast.Attribute)
+                        and isinstance(node.value, ast.Name)
+                        and node.value.id.startswith("imap")):
+                    self.assertNotIn(node.attr.lower(), banned, func.__name__)
+                if isinstance(node, ast.Constant) and isinstance(
+                        node.value, str):
+                    self.assertNotIn(
+                        node.value.upper(),
+                        {"COPY", "STORE", "EXPUNGE", "CREATE", "CLOSE",
+                         "DELETE", "APPEND"},
+                        func.__name__,
+                    )
 
 
 class TestHasCapability(unittest.TestCase):

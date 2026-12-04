@@ -2423,6 +2423,8 @@ def archive_inbox_messages(  # pylint: disable=too-many-return-statements,too-ma
     non-zero uidvalidity from list_messages.  Without all three nothing
     touches IMAP and a simulated result is returned.
 
+    Pass UIDs as integers (convert the string uids from list_messages).
+
     Args:
         uids: INBOX UIDs to archive (positive integers).
         uidvalidity: INBOX UIDVALIDITY from list_messages.

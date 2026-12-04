@@ -129,6 +129,8 @@ archive_folder = "Archive"
 # iCloud trash: flagged \Trash in LIST output.
 trash_folder = "Deleted Messages"
 # Per-run caps for batch action tools.
+# Note: the remote archive_inbox_messages schema caps a call at 50 UIDs
+# regardless of this value (the lower of the two applies).
 max_moves_per_run = 50
 max_trashes_per_run = 50
 

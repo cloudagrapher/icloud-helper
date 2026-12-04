@@ -1192,14 +1192,6 @@ class TestArchiveInboxMessages:
         assert [r["status"] for r in result["results"]] == ["error", "error"]
         assert "still in INBOX" in result["results"][0]["reason"]
 
-    def test_copyuid_determines_moved(self) -> None:
-        imap = _archive_imap(
-            move=("OK", [b"[COPYUID 9 101 7] Moved"]))
-        result, _, _ = _run_archive(imap, uids=(101,))
-        assert result["results"][0]["status"] == "moved"
-        searches = [c for c in imap.uid.call_args_list if c.args[0] == "SEARCH"]
-        assert len(searches) == 1  # no re-search needed
-
     def test_move_bad_is_audited_as_error(self) -> None:
         imap = _archive_imap(move_raises=imaplib.IMAP4.error("BAD parse"))
         result, _, audit = _run_archive(imap)
@@ -1219,11 +1211,6 @@ class TestArchiveInboxMessages:
         assert [r["status"] for r in result["results"]] == ["unknown", "unknown"]
         assert [c.kwargs["result"] for c in _final(audit)] == [
             "unknown", "unknown"]
-
-    def test_malformed_copyuid_is_unknown(self) -> None:
-        imap = _archive_imap(move=("OK", [b"[COPYUID 9 1::2 1] x"]))
-        result, _, _ = _run_archive(imap, uids=(101,))
-        assert result["results"][0]["status"] == "unknown"
 
     def test_lowercase_trash_destination_refused(self) -> None:
         result, sess, _ = _run_archive(
