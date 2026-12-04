@@ -1,18 +1,23 @@
-# Remote read-only deployment (Unraid + Tailscale + Caddy)
+# Remote read-only deployment (Unraid + Cloudflare Tunnel)
 
-This runs `icloud_helper.remote_server` so claude.ai can use icloud-helper as a
-custom connector.  The local stdio server (`icloud_helper.mcp_server`, ADR-013)
-is unchanged and keeps every tool.  The remote one exposes five read tools
-only: `list_messages`, `get_message_body`, `list_flagged_messages`,
-`find_unsubscribe_links` and `get_attachment` (no `save_to`).  See ADR-018.
+This runs `icloud_helper.remote_server` on Unraid so claude.ai can use
+icloud-helper as a custom connector, published through the Cloudflare Tunnel
+that already runs on Unraid.  The local stdio server (`icloud_helper.mcp_server`,
+ADR-013) is unchanged and keeps every tool.  The remote one exposes five read
+tools only: `list_messages`, `get_message_body`, `list_flagged_messages`,
+`find_unsubscribe_links` and `get_attachment` (no `save_to`).  See ADR-018 and
+ADR-019.
 
 ```
-claude.ai ──https──> Caddy on the VPS (tag:edge) ──tailnet──> icloud-helper on Unraid (tag:mcp)
-                     /mcp, /token, /register, /.well-known/*: Anthropic IPs only
-                     /authorize, /auth/callback, /consent: open (your browser)
+claude.ai ──https──> Cloudflare edge ──tunnel──> cloudflared on Unraid ──docker network──> icloud-helper:8765
+                     WAF: /mcp, /token, /register, /.well-known/*: Anthropic IPs only
+                          /authorize, /auth/callback, /consent: open (your browser)
+                          anything else: blocked
 ```
 
 Every `<placeholder>` below is yours to fill.  Never commit a filled-in copy.
+Cloudflare terminates TLS, so mail content passes through Cloudflare in
+transit.
 
 ## 1. GitHub OAuth app
 
@@ -22,9 +27,8 @@ OAuth Apps):
 - Homepage URL: `https://<mcp.your-domain.example>`
 - Authorization callback URL: `https://<mcp.your-domain.example>/auth/callback`
 
-Note the client id.  Generate a client secret and put it straight into the
-secret file in step 2.  Find your numeric user id with
-`gh api user --jq .id` (pinning it survives a username change).
+Note the client id.  Generate the client secret only in step 2, straight into
+its file.  Your numeric user id is `gh api user --jq .id`.
 
 ## 2. Files on Unraid
 
@@ -35,23 +39,34 @@ config.toml              remote copy, with allow_confirmed_actions = false
                          and allow_delete = false (defence in depth)
 policy.toml              copy of the local one
 secrets/                 icloud_email, icloud_app_password  (mode 600)
-secrets-runtime/         ts_authkey, github_client_secret, jwt_signing_key
+secrets-runtime/         github_client_secret, jwt_signing_key
 state/                   empty; the container creates mailcleaner.db
 fastmcp/                 empty; encrypted OAuth client and token state
-tailscale/               empty; Tailscale node state
 ```
 
 - `jwt_signing_key`: `openssl rand -base64 48 > secrets-runtime/jwt_signing_key`
-- `ts_authkey`: a tagged (`tag:mcp`), pre-approved, single-use auth key.
 - Make `secrets/`, `state/` and `fastmcp/` owned by uid 10001 (the container
   user): `chown -R 10001:10001 secrets state fastmcp && chmod 600 secrets/*`.
 - Use a separate iCloud app-specific password for this host, so revoking it
   doesn't touch the Mac.
 
-## 3. Start it
+## 3. Find the tunnel's Docker network
 
 ```
-cd deploy/unraid
+docker inspect <cloudflared-container> --format '{{json .NetworkSettings.Networks}}'
+```
+
+Set `TUNNEL_NETWORK` to that network's name (in a `.env` next to
+`compose.yaml`, or replace the placeholder).  If the network is `host`,
+cloudflared can't resolve container names: drop the `networks:` blocks, add
+`ports: ["127.0.0.1:8765:8765"]`, and point the tunnel at
+`http://localhost:8765` in step 5.
+
+## 4. Start it
+
+From `deploy/unraid`, with Unraid's Compose Manager plugin or a shell:
+
+```
 docker compose up -d --build
 docker compose logs -f icloud-helper
 ```
@@ -59,31 +74,38 @@ docker compose logs -f icloud-helper
 The log line should read `icloud-helper remote: read-only, 5 tools, allowed
 GitHub login <you>`.
 
-## 4. Tailscale ACL
+## 5. Tunnel route
 
-Allow only the edge to reach the app, on one port:
+In Cloudflare Zero Trust, open the existing tunnel's configuration and add a
+public hostname: `<mcp.your-domain.example>` to service
+`http://icloud-helper:8765`.  Cloudflare creates the DNS record.
 
-```json
-{"action": "accept", "src": ["tag:edge"], "dst": ["tag:mcp:8765"]}
-```
+## 6. WAF rules
 
-## 5. Caddy on the VPS
+Add the two custom rules in `deploy/cloudflare/waf-rules.txt` to the zone.
+Check that zone-wide settings don't get in Claude's way: a per-IP rate limit
+or Bot Fight Mode applied to this hostname can throttle or challenge
+Anthropic's servers, since all Claude calls come from a few addresses.
 
-Copy `deploy/vps/Caddyfile` into the VPS's Caddy config, fill the
-placeholders and reload.  If the DERP relay already holds 443 on that VPS,
-move one of them first (a second IP, or a second small VPS).
-
-## 6. Add the connector
+## 7. Add the connector
 
 claude.ai > Settings > Connectors > Add custom connector, URL
 `https://<mcp.your-domain.example>/mcp`.  Sign in with GitHub and approve the
 consent page.  Any other GitHub account gets a 401 on every call.
 
+## Check after deploying
+
+- `curl -s -o /dev/null -w '%{http_code}' -X POST https://<host>/mcp` from
+  your own network returns 403 (WAF), not 401.
+- A path outside the allowed list returns 403.
+- In Claude, after signing in, `list_messages` returns mail.
+- A second GitHub account is turned away.
+
 ## Kill switch (fastest first)
 
 1. Remove the connector in claude.ai.
-2. Disable the Caddy site and reload Caddy.
-3. Remove the `tag:edge -> tag:mcp` ACL grant.
+2. Delete the public hostname from the tunnel.
+3. `docker compose down` on Unraid.
 4. Replace `jwt_signing_key` and restart, which invalidates every issued token.
 5. Revoke the host's iCloud app-specific password at account.apple.com.
 
@@ -93,7 +115,7 @@ consent page.  Any other GitHub account gets a 401 on every call.
   environment).  WeasyPrint's Pango libraries are installed because
   `mcp_server` imports it.
 - No live GitHub sign-in has been run against a real OAuth app.
-- The Caddyfile was not checked with `caddy validate`.
-- `TS_AUTHKEY: file:...` relies on the Tailscale image reading a key from a
-  file; if your image version doesn't, pass the key once via `TS_AUTHKEY` and
-  remove it after the node registers.
+- The WAF expressions follow Cloudflare's documented syntax but haven't been
+  saved in a dashboard.
+- Cloudflare's proxy ends a response that sends nothing for about 100 seconds
+  on the Free plan.  The read tools normally answer well inside that.

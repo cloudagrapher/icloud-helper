@@ -2,6 +2,16 @@
 
 Brief log of work completed. No external ticket system — dates + summaries. Newest at top.
 
+### Week of 2026-11-30
+
+**Completed:**
+- 2026-12-04: **Deploy via the existing Cloudflare Tunnel (ADR-019), branch
+  `deploy-cloudflare-tunnel`.** Dropped the VPS, Caddy and Tailscale sidecar;
+  compose now joins cloudflared's Docker network with no published ports; the
+  Anthropic IP allowlist moved to two WAF custom rules
+  (`deploy/cloudflare/waf-rules.txt`); README rewritten. No code changes.
+  Status: ready for review, not deployed.
+
 ### Week of 2026-11-09
 
 **Completed:**
