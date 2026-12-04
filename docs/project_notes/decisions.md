@@ -212,3 +212,20 @@ ADRs for icloud-helper. Newest considerations appended; keep all entries.
 - ✅ Kill switch at five independent layers (connector, Caddy, ACL, JWT key, app password).
 - ❌ A second deployment to keep in step with `mcp_server` changes; `test_remote_server.py` pins the tool surface so additions are deliberate.
 - ❌ Follow-up: egress details (e.g. `find_unsubscribe_links`' `egress_preview`) can include resolved IP strings. Harmless locally; review before relying on the remote server for anything shared.
+
+### ADR-019: Publish the remote entrypoint through the existing Cloudflare Tunnel, not a VPS (2026-12-04)
+
+**Context:**
+- ADR-018 put Caddy on a VPS as the public front door, reaching Unraid over Tailscale, so Unraid opened no ports.
+- Stefan already runs a Cloudflare Tunnel from Unraid, which gives the same property (no inbound port) with one fewer server.
+
+**Decision:**
+- Drop the VPS, Caddy and the Tailscale sidecar. icloud-helper joins the Docker network of the existing cloudflared container; the tunnel gets a public hostname pointing at `http://icloud-helper:8765`.
+- The Anthropic IP allowlist and path restrictions move from Caddy to two Cloudflare WAF custom rules (`deploy/cloudflare/waf-rules.txt`).
+- Application code is unchanged: the tool allowlist, read-only guard and single-account GitHub OAuth gate from ADR-018 still apply.
+
+**Consequences:**
+- ✅ One fewer server to patch and pay for; DNS and TLS are handled by Cloudflare.
+- ❌ Cloudflare terminates TLS, so mail content passes through Cloudflare in transit (with Caddy it terminated on Stefan's VPS).
+- ❌ Zone-wide Cloudflare settings (rate limits, Bot Fight Mode) can affect Claude's few egress IPs; check them for this hostname.
+- ❌ Cloudflare's ~100 s proxy timeout is lower than Claude's 300 s tool-call limit.

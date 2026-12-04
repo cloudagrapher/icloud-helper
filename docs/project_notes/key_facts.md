@@ -37,12 +37,12 @@ Non-sensitive project configuration and constants. **No secret values here** —
 - `save_message_pdf` (added 2026-07-08, ADR-017): renders a flagged message's original text/html to PDF in-process via WeasyPrint (no JS engine, fail-closed egress fetcher — cid:+data: only). Gated like `get_attachment` (no arm flag, no confirmed-action gate) because it performs zero egress and only a local write. Reuses `attachments.downloads_dir` + `flagged.max_attachment_bytes` — NO new config key. Requires WeasyPrint in `.venv` (`weasyprint==69.0`) plus Pango via `brew install weasyprint`. ⚠️ WeasyPrint 69.0 deprecates the dict `url_fetcher` API (class-based `URLFetcher` on a future bump).
 - Transport: stdio, local (ADR-013).
 
-## Remote MCP server (ADR-018, branch `remote-http-oauth`)
+## Remote MCP server (ADR-018, ADR-019)
 
 - Entrypoint: `python -m icloud_helper.remote_server` (Streamable HTTP, default `0.0.0.0:8765/mcp`). Deps: `requirements-remote.txt` (`fastmcp==3.4.11`, do NOT bump to 4.x while stdio uses `mcp` 1.x).
 - 5 tools: `list_messages`, `get_message_body`, `list_flagged_messages`, `find_unsubscribe_links`, `get_attachment` (no `save_to`). Read-only guard on (`ICLOUD_HELPER_READ_ONLY=1`).
 - Env: `ICLOUD_HELPER_PUBLIC_URL`, `_GITHUB_CLIENT_ID`, `_GITHUB_CLIENT_SECRET_FILE`, `_ALLOWED_GITHUB_LOGIN`, `_ALLOWED_GITHUB_ID`, `_JWT_KEY_FILE`, `_ALLOW_CLAUDE_CODE`, `_HOST`/`_PORT`/`_PATH`; `FASTMCP_HOME` for OAuth state. Secrets by file only.
-- Deploy files: `deploy/unraid/compose.yaml`, `deploy/vps/Caddyfile`, `deploy/README.md` (setup + kill switch).
+- Deploy files (ADR-019, Cloudflare Tunnel, no VPS): `deploy/unraid/compose.yaml`, `deploy/cloudflare/waf-rules.txt`, `deploy/README.md` (setup + kill switch).
 
 ## Automation
 

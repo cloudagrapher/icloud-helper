@@ -1,55 +1,36 @@
-# icloud-helper remote (read-only) on Unraid, reachable only over Tailscale.
+# icloud-helper remote (read-only) on Unraid, published through the
+# Cloudflare Tunnel you already run there.
 #
-# Two containers share one network namespace:
-#   tailscale     joins the tailnet as "icloud-helper" with tag:mcp
-#   icloud-helper serves HTTP on :8765 inside that namespace; no host ports
+# No host ports are published.  The container joins the Docker network your
+# cloudflared container is on, and the tunnel's public hostname points at
+# http://icloud-helper:8765.  If cloudflared runs with host networking
+# instead, see deploy/README.md.
 #
 # Every value in angle brackets is a placeholder.  Secrets live in files under
 # ${APPDATA}/secrets*; nothing secret goes in this file or in environment
-# variables.  See deploy/README.md for the full setup.
+# variables.
 
 name: icloud-helper
 
-x-hardening: &hardening
-  restart: unless-stopped
-  security_opt:
-    - no-new-privileges:true
-
 services:
-  tailscale:
-    <<: *hardening
-    image: tailscale/tailscale:stable
-    hostname: icloud-helper
-    environment:
-      TS_HOSTNAME: icloud-helper
-      TS_STATE_DIR: /var/lib/tailscale
-      # Auth key is read from a file (tagged, pre-approved, non-reusable).
-      TS_AUTHKEY: file:/run/secrets/ts_authkey
-      TS_EXTRA_ARGS: --advertise-tags=tag:mcp
-      TS_USERSPACE: "false"
-    volumes:
-      - ${APPDATA:-/mnt/user/appdata/icloud-helper}/tailscale:/var/lib/tailscale
-    devices:
-      - /dev/net/tun:/dev/net/tun
-    cap_add:
-      - NET_ADMIN
-    secrets:
-      - ts_authkey
-
   icloud-helper:
-    <<: *hardening
     build:
       context: ../..
       dockerfile: Dockerfile
     image: icloud-helper-remote:local
-    network_mode: service:tailscale
-    depends_on:
-      - tailscale
+    container_name: icloud-helper
+    restart: unless-stopped
     read_only: true
     tmpfs:
       - /tmp:size=64m,mode=1777
     cap_drop:
       - ALL
+    security_opt:
+      - no-new-privileges:true
+    expose:
+      - "8765"
+    networks:
+      - tunnel
     environment:
       ICLOUD_HELPER_PUBLIC_URL: https://<mcp.your-domain.example>
       ICLOUD_HELPER_GITHUB_CLIENT_ID: <github-oauth-app-client-id>
@@ -74,9 +55,13 @@ services:
       - github_client_secret
       - jwt_signing_key
 
+networks:
+  tunnel:
+    external: true
+    # The Docker network your cloudflared container is attached to.
+    name: ${TUNNEL_NETWORK:-<cloudflared-docker-network>}
+
 secrets:
-  ts_authkey:
-    file: ${APPDATA:-/mnt/user/appdata/icloud-helper}/secrets-runtime/ts_authkey
   github_client_secret:
     file: ${APPDATA:-/mnt/user/appdata/icloud-helper}/secrets-runtime/github_client_secret
   jwt_signing_key:
