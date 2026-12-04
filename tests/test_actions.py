@@ -422,6 +422,30 @@ class TestMoveUidsStrict(unittest.TestCase):
         with self.assertRaises(MoveOutcomeUnknown):
             move_uids_strict(imap, [1], "Archive")
 
+    def test_recheck_failure_is_unknown_not_moved(self) -> None:
+        for second in (("NO", [b"x"]), imaplib.IMAP4.error("boom")):
+            for move in (("NO", [b"x"]), imaplib.IMAP4.error("BAD")):
+                imap = _make_imap()
+                imap.uid.side_effect = [("OK", [b"1"]), move, second]
+                with self.assertRaises(MoveOutcomeUnknown):
+                    move_uids_strict(imap, [1], "Archive")
+
+    def test_copyuid_reversed_and_huge_ranges(self) -> None:
+        imap = _make_imap()
+        imap.uid.side_effect = [
+            ("OK", [b"101 102 103"]),
+            ("OK", [b"[COPYUID 9 102:101,1:4294967295 5:6,1:4294967295] ok"]),
+        ]
+        out = move_uids_strict(imap, [101, 102, 103], "Archive")
+        self.assertEqual(out.moved, [101, 102, 103])
+        imap = _make_imap()
+        imap.uid.side_effect = [
+            ("OK", [b"101 102 103"]),
+            ("OK", [b"[COPYUID 9 102:101 5:6] ok"]),
+        ]
+        out = move_uids_strict(imap, [101, 102, 103], "Archive")
+        self.assertEqual((out.moved, out.not_moved), ([101, 102], [103]))
+
     def test_source_has_no_forbidden_calls(self) -> None:
         import ast
         import inspect

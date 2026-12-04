@@ -222,17 +222,24 @@ class MoveOutcome(NamedTuple):
 _COPYUID_RE = re.compile(rb"COPYUID\s+\d+\s+([\d:,]+)\s+[\d:,]+", re.I)
 
 
-def _expand_uid_set(text: bytes) -> Set[int]:
-    """Expand an IMAP UID set such as ``b"5:7,9"`` into integers."""
-    out: Set[int] = set()
+def _uid_ranges(text: bytes) -> List[Tuple[int, int]]:
+    """Parse an IMAP UID set such as ``b"5:7,9"`` into (min, max) pairs.
+
+    Ranges may be written in either order (RFC 3501 allows ``7:5``) and are
+    never expanded, so ``1:4294967295`` costs nothing.
+    """
+    out: List[Tuple[int, int]] = []
     for part in text.decode("ascii").split(","):
         lo, _, hi = part.partition(":")
-        out.update(range(int(lo), int(hi or lo) + 1))
+        first, second = int(lo), int(hi or lo)
+        out.append((min(first, second), max(first, second)))
     return out
 
 
-def _copyuid_sources(imap: imaplib.IMAP4_SSL, data: object) -> Optional[Set[int]]:
-    """Return source UIDs from a COPYUID response code, or None if absent."""
+def _copyuid_ranges(
+    imap: imaplib.IMAP4_SSL, data: object
+) -> Optional[List[Tuple[int, int]]]:
+    """Return source UID ranges from a COPYUID response code, or None."""
     chunks: List[bytes] = [d for d in (data or []) if isinstance(d, bytes)]  # type: ignore[union-attr]
     try:
         _typ, extra = imap.response("OK")
@@ -240,14 +247,32 @@ def _copyuid_sources(imap: imaplib.IMAP4_SSL, data: object) -> Optional[Set[int]
             chunks.extend(d for d in extra if isinstance(d, bytes))
     except (imaplib.IMAP4.error, AttributeError, ValueError):
         pass
-    found: Set[int] = set()
-    seen = False
+    found: List[Tuple[int, int]] = []
     for chunk in chunks:
         match = _COPYUID_RE.search(chunk)
         if match:
-            seen = True
-            found |= _expand_uid_set(match.group(1))
-    return found if seen else None
+            found.extend(_uid_ranges(match.group(1)))
+    return found or None
+
+
+def _strict_remaining(imap: imaplib.IMAP4_SSL, spec: str) -> Set[int]:
+    """UID SEARCH that fails loudly; used to verify what a MOVE did.
+
+    Raises:
+        MoveOutcomeUnknown: On any IMAP error or non-OK status.
+    """
+    try:
+        status, data = imap.uid("SEARCH", None, f"UID {spec}")  # type: ignore[attr-defined]
+    except imaplib.IMAP4.error as exc:
+        raise MoveOutcomeUnknown(f"post-MOVE check failed: {exc}"[:200]) from exc
+    if status != "OK":
+        raise MoveOutcomeUnknown(f"post-MOVE SEARCH returned {status}")
+    raw = data[0] if data else None
+    if not raw:
+        return set()
+    if isinstance(raw, bytes):
+        raw = raw.decode("ascii", errors="ignore")
+    return {int(p) for p in str(raw).split() if p.isdigit()}
 
 
 def move_uids_strict(
@@ -280,7 +305,7 @@ def move_uids_strict(
     if not present:
         return MoveOutcome([], missing, [], "")
     error = ""
-    sources: Optional[Set[int]] = None
+    ranges: Optional[List[Tuple[int, int]]] = None
     try:
         status, data = imap.uid(
             "MOVE",
@@ -288,18 +313,17 @@ def move_uids_strict(
             _encode_mailbox(dest),
         )
         if status == "OK":
-            sources = _copyuid_sources(imap, data)
+            ranges = _copyuid_ranges(imap, data)
         else:
             error = f"UID MOVE refused: {data!r}"[:200]
     except imaplib.IMAP4.abort as exc:
         raise MoveOutcomeUnknown(f"connection lost during MOVE: {exc}"[:200]) from exc
     except imaplib.IMAP4.error as exc:
         error = f"UID MOVE failed: {exc}"[:200]
-    if sources is not None:
-        moved = present & sources
+    if ranges is not None:
+        moved = {u for u in present if any(lo <= u <= hi for lo, hi in ranges)}
     else:
-        still = set(uid_search(imap, f"UID {spec}"))
-        moved = present - still
+        moved = present - _strict_remaining(imap, spec)
     return MoveOutcome(
         sorted(moved), missing, sorted(present - moved), error
     )
