@@ -244,7 +244,8 @@ ADRs for icloud-helper. Newest considerations appended; keep all entries.
 - The flag is independent of `allow_confirmed_actions` and `dry_run`. Each call also needs `confirm=true` and the non-zero INBOX uidvalidity; a mismatch refuses the call.
 - `readonly_guard` stays on. A named, ContextVar-scoped exemption (`exempt(INBOX_ARCHIVE_MOVE)`) lets `select_folder_readwrite` open INBOX only, only inside the tool. Other folders, one-click egress and SMTP stay refused inside the block.
 - IMAP is MOVE only (RFC 6851), one `UID MOVE` per call. If the server does not advertise MOVE the call is refused. No CREATE, COPY, STORE or EXPUNGE is ever sent. A COPY+\Deleted fallback would need an EXPUNGE to finish, and a plain EXPUNGE removes every other \Deleted message in INBOX, not just ours.
-- Limits: at most `max_moves_per_run` UIDs per call (whole call rejected above that). Every live UID writes an audit row (`method=remote-archive`).
+- Limits: at most `max_moves_per_run` UIDs per call (whole call rejected above that). UIDs must be strict integers in 1..4294967295 (no bool, float or string coercion). Every live UID writes an audit row (`method=remote-archive`); a connection abort mid-MOVE audits every UID as `unknown`.
+- Moved status comes from the COPYUID response code, or from a second read-only SEARCH when the server sends none; UIDs still in INBOX are reported as errors, not moved. The tool sends only SEARCH and MOVE.
 
 **Consequences:**
 - ✅ Narrow blast radius: messages can only go INBOX to Archive, and a mistaken move is reversible by hand.

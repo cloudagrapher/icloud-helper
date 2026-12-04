@@ -102,6 +102,30 @@ def test_archive_tool_registered_only_when_flag_on(monkeypatch):
     assert set(props) == {"uids", "uidvalidity", "confirm"}
 
 
+@pytest.mark.parametrize("bad_uids", [[True], [5.0], ["7"], [2**40]])
+def test_archive_tool_rejects_non_strict_uids_via_fastmcp(monkeypatch, bad_uids):
+    """Pydantic must not coerce bool/float/str UIDs; no IMAP session opens."""
+    from fastmcp import Client
+
+    from icloud_helper import actions
+
+    server = _server_with_archive_flag(monkeypatch, True)
+
+    async def _call():
+        async with Client(server) as client:
+            return await client.call_tool(
+                rs.ARCHIVE_TOOL,
+                {"uids": bad_uids, "uidvalidity": 1, "confirm": True},
+                raise_on_error=False,
+            )
+
+    with patch.object(actions, "open_readwrite_session") as sess:
+        result = asyncio.run(_call())
+    sess.assert_not_called()
+    payload = result.structured_content or {}
+    assert result.is_error or "error" in payload
+
+
 def test_remote_get_attachment_has_no_save_to():
     server = rs.build_server()
     tools = {t.name: t for t in asyncio.run(server.list_tools())}

@@ -1041,15 +1041,21 @@ class TestUnsubscribeMessageGatesEvaluated:
 # ---------------------------------------------------------------------------
 
 
-def _archive_imap(search=b"101 102", move=("OK", [b"done"]), caps=b"IMAP4rev1 MOVE"):
-    """Mock IMAP that answers SEARCH and MOVE and advertises ``caps``."""
+def _archive_imap(search=b"101 102", move=("OK", [b"done"]), caps=b"IMAP4rev1 MOVE",
+                  move_raises=None):
+    """Mock IMAP: SEARCH reflects moves; MOVE OK empties the source set."""
     imap = MagicMock(spec=imaplib.IMAP4_SSL)
     imap.capability.return_value = ("OK", [caps])
+    state = {"search": search}
 
     def _uid(command, *args):
         if command == "SEARCH":
-            return ("OK", [search])
+            return ("OK", [state["search"]])
         if command == "MOVE":
+            if move_raises is not None:
+                raise move_raises
+            if move[0] == "OK":
+                state["search"] = b""
             return move
         raise AssertionError(f"unexpected UID {command}")
 
@@ -1107,6 +1113,8 @@ class TestArchiveInboxMessages:
         imap.uid.assert_not_called()
         assert audit.call_count == 1
         assert audit.call_args.kwargs["result"] == "refused"
+        detail = audit.call_args.kwargs["detail"]
+        assert "uids=101,102" in detail and "uidvalidity_changed" in detail
 
     def test_no_move_capability_refused(self) -> None:
         imap = _archive_imap(caps=b"IMAP4rev1 IDLE")
@@ -1150,6 +1158,105 @@ class TestArchiveInboxMessages:
         assert [r["status"] for r in result["results"]] == ["error", "error"]
         assert all(c.kwargs["result"] == "error"
                    for c in audit.call_args_list)
+
+    def test_move_no_but_some_moved_is_split(self) -> None:
+        imap = _archive_imap(move=("NO", [b"partial"]))
+        orig = imap.uid.side_effect
+        calls = {"n": 0}
+
+        def _uid(command, *args):
+            if command == "SEARCH":
+                calls["n"] += 1
+                return ("OK", [b"101 102" if calls["n"] == 1 else b"102"])
+            return orig(command, *args)
+
+        imap.uid.side_effect = _uid
+        result, _, _ = _run_archive(imap)
+        assert [r["status"] for r in result["results"]] == ["moved", "error"]
+
+    def test_ok_but_still_in_inbox_is_not_reported_moved(self) -> None:
+        imap = _archive_imap()
+        orig = imap.uid.side_effect
+        imap.uid.side_effect = lambda c, *a: (
+            ("OK", [b"101 102"]) if c == "SEARCH" else orig(c, *a))
+        result, _, _ = _run_archive(imap)
+        assert [r["status"] for r in result["results"]] == ["error", "error"]
+        assert "still in INBOX" in result["results"][0]["reason"]
+
+    def test_copyuid_determines_moved(self) -> None:
+        imap = _archive_imap(
+            move=("OK", [b"[COPYUID 9 101 7] Moved"]))
+        result, _, _ = _run_archive(imap, uids=(101,))
+        assert result["results"][0]["status"] == "moved"
+        searches = [c for c in imap.uid.call_args_list if c.args[0] == "SEARCH"]
+        assert len(searches) == 1  # no re-search needed
+
+    def test_move_bad_is_audited_as_error(self) -> None:
+        imap = _archive_imap(move_raises=imaplib.IMAP4.error("BAD parse"))
+        result, _, audit = _run_archive(imap)
+        assert [r["status"] for r in result["results"]] == ["error", "error"]
+        assert audit.call_count == 2
+
+    def test_move_abort_is_audited_unknown(self) -> None:
+        imap = _archive_imap(move_raises=imaplib.IMAP4.abort("socket"))
+        result, _, audit = _run_archive(imap)
+        assert [r["status"] for r in result["results"]] == ["unknown", "unknown"]
+        assert [c.kwargs["result"] for c in audit.call_args_list] == [
+            "unknown", "unknown"]
+
+    def test_audit_failure_does_not_raise(self) -> None:
+        imap = _archive_imap()
+        cfg = _make_global_config(allow_remote_inbox_archive=True)
+
+        @contextmanager
+        def _session(folder, secrets):
+            yield imap, 12345
+
+        with patch.object(srv, "_config", cfg), \
+                patch.object(_actions, "open_readwrite_session",
+                             side_effect=_session), \
+                patch.object(srv._store, "append_audit",
+                             side_effect=RuntimeError("db locked")):
+            result = srv.archive_inbox_messages([101, 102], 12345, True)
+        assert result["results"][0]["status"] == "moved"
+
+    def test_simulated_envelope_shape(self) -> None:
+        result, _, _ = _run_archive(_archive_imap(), confirm=False)
+        assert "allow_confirmed_actions" not in result
+        assert result["allow_remote_inbox_archive"] is True
+        assert result["results"][0]["uid"] == "101"
+
+    def test_inbox_destination_case_insensitive(self) -> None:
+        result, sess, _ = _run_archive(_archive_imap(), archive_folder="Inbox")
+        assert result["error"] == "invalid_destination"
+        sess.assert_not_called()
+
+    def test_uid_above_32_bit_rejected(self) -> None:
+        result, sess, _ = _run_archive(_archive_imap(), uids=[2**32])
+        assert result["error"] == "invalid_uids"
+        sess.assert_not_called()
+
+    def test_real_session_path_with_guard_enabled(self) -> None:
+        """Real open_readwrite_session + select_folder_readwrite under the guard."""
+        from icloud_helper import readonly_guard
+
+        imap = _archive_imap()
+        imap.select.return_value = ("OK", [b"5"])
+        cfg = _make_global_config(allow_remote_inbox_archive=True)
+        readonly_guard.enable()
+        try:
+            with patch.object(srv, "_config", cfg), \
+                    patch.object(_actions, "read_secret", return_value="x"), \
+                    patch.object(_actions, "connect_and_login",
+                                 return_value=imap), \
+                    patch.object(_actions, "get_uidvalidity",
+                                 return_value=12345), \
+                    patch.object(srv._store, "append_audit"):
+                result = srv.archive_inbox_messages([101, 102], 12345, True)
+        finally:
+            readonly_guard.disable()
+        imap.select.assert_called_once_with("INBOX", readonly=False)
+        assert [r["status"] for r in result["results"]] == ["moved", "moved"]
 
     @pytest.mark.parametrize("uids", [[], [0], [-5, 3], [True]])
     def test_invalid_uids_rejected_before_session(self, uids) -> None:

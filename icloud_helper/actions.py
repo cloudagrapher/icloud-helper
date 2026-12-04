@@ -19,9 +19,10 @@ from __future__ import annotations
 
 import imaplib
 import logging
+import re
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator, List, Tuple
+from typing import Iterator, List, NamedTuple, Optional, Set, Tuple
 
 from icloud_helper.disposition import (
     _encode_mailbox,
@@ -198,16 +199,68 @@ def trash_message(
     )
 
 
+class MoveOutcomeUnknown(ActionsError):
+    """The connection died mid-MOVE, so what moved cannot be known."""
+
+
+class MoveOutcome(NamedTuple):
+    """Result of move_uids_strict (all lists sorted).
+
+    Attributes:
+        moved: UIDs confirmed gone from the source folder.
+        missing: UIDs that were not in the source folder to begin with.
+        not_moved: UIDs present before the MOVE and still there after it.
+        error: Server text when the MOVE was refused (NO/BAD), else "".
+    """
+
+    moved: List[int]
+    missing: List[int]
+    not_moved: List[int]
+    error: str
+
+
+_COPYUID_RE = re.compile(rb"COPYUID\s+\d+\s+([\d:,]+)\s+[\d:,]+", re.I)
+
+
+def _expand_uid_set(text: bytes) -> Set[int]:
+    """Expand an IMAP UID set such as ``b"5:7,9"`` into integers."""
+    out: Set[int] = set()
+    for part in text.decode("ascii").split(","):
+        lo, _, hi = part.partition(":")
+        out.update(range(int(lo), int(hi or lo) + 1))
+    return out
+
+
+def _copyuid_sources(imap: imaplib.IMAP4_SSL, data: object) -> Optional[Set[int]]:
+    """Return source UIDs from a COPYUID response code, or None if absent."""
+    chunks: List[bytes] = [d for d in (data or []) if isinstance(d, bytes)]  # type: ignore[union-attr]
+    try:
+        _typ, extra = imap.response("OK")
+        if isinstance(extra, (list, tuple)):
+            chunks.extend(d for d in extra if isinstance(d, bytes))
+    except (imaplib.IMAP4.error, AttributeError, ValueError):
+        pass
+    found: Set[int] = set()
+    seen = False
+    for chunk in chunks:
+        match = _COPYUID_RE.search(chunk)
+        if match:
+            seen = True
+            found |= _expand_uid_set(match.group(1))
+    return found if seen else None
+
+
 def move_uids_strict(
     imap: imaplib.IMAP4_SSL,
     uids: List[int],
     dest: str,
-) -> Tuple[List[int], List[int]]:
+) -> MoveOutcome:
     """Move ``uids`` with one RFC 6851 ``UID MOVE``; no fallback of any kind.
 
-    Issues only ``UID SEARCH`` (to learn which UIDs still exist) and one
-    ``UID MOVE``.  Never CREATE, COPY, STORE or EXPUNGE.  The caller must
-    have checked the MOVE capability.
+    Issues only ``UID SEARCH`` and one ``UID MOVE``.  Never CREATE, COPY,
+    STORE or EXPUNGE.  The caller must have checked the MOVE capability.
+    What actually moved is taken from the COPYUID response code when the
+    server sends one, otherwise from a second read-only SEARCH.
 
     Args:
         imap: Connection with the source folder selected read-write.
@@ -215,21 +268,38 @@ def move_uids_strict(
         dest: Destination mailbox name (plain, unquoted).
 
     Returns:
-        Tuple of (moved UIDs, missing UIDs), both sorted.
+        MoveOutcome(moved, missing, not_moved, error).
 
     Raises:
-        ActionsError: If the server answers the MOVE with a non-OK status.
+        MoveOutcomeUnknown: If the connection aborted during the MOVE.
     """
-    wanted = sorted(set(uids))
-    uid_set = ",".join(str(u) for u in wanted)
-    wanted_set = set(wanted)
-    present = [u for u in uid_search(imap, f"UID {uid_set}") if u in wanted_set]
-    missing = [u for u in wanted if u not in set(present)]
+    wanted = set(uids)
+    spec = ",".join(str(u) for u in sorted(wanted))
+    present = set(uid_search(imap, f"UID {spec}")) & wanted
+    missing = sorted(wanted - present)
     if not present:
-        return [], missing
-    status, data = imap.uid(
-        "MOVE", ",".join(str(u) for u in present), _encode_mailbox(dest)
+        return MoveOutcome([], missing, [], "")
+    error = ""
+    sources: Optional[Set[int]] = None
+    try:
+        status, data = imap.uid(
+            "MOVE",
+            ",".join(str(u) for u in sorted(present)),
+            _encode_mailbox(dest),
+        )
+        if status == "OK":
+            sources = _copyuid_sources(imap, data)
+        else:
+            error = f"UID MOVE refused: {data!r}"[:200]
+    except imaplib.IMAP4.abort as exc:
+        raise MoveOutcomeUnknown(f"connection lost during MOVE: {exc}"[:200]) from exc
+    except imaplib.IMAP4.error as exc:
+        error = f"UID MOVE failed: {exc}"[:200]
+    if sources is not None:
+        moved = present & sources
+    else:
+        still = set(uid_search(imap, f"UID {spec}"))
+        moved = present - still
+    return MoveOutcome(
+        sorted(moved), missing, sorted(present - moved), error
     )
-    if status != "OK":
-        raise ActionsError(f"UID MOVE refused: {data!r}"[:200])
-    return present, missing

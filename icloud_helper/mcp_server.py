@@ -32,6 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from pydantic import StrictInt
 from mcp.server.fastmcp import FastMCP  # pylint: disable=import-error  # requires Python >=3.10; runs under .venv-mcp
 
 from icloud_helper import attachments as _attachments
@@ -50,7 +51,7 @@ from icloud_helper.unsubscribe import (
     unsubscribe_one_click,
 )
 from icloud_helper import actions as _actions
-from icloud_helper.actions import ActionsError
+from icloud_helper.actions import ActionsError, MoveOutcomeUnknown
 from icloud_helper import read_surface
 from icloud_helper.auth import check_sender_auth, extract_auth_signals
 from icloud_helper.body_links import (
@@ -2370,8 +2371,10 @@ def move_messages(  # pylint: disable=too-many-return-statements,too-many-branch
 _ARCHIVE_SOURCE = "INBOX"
 
 
-def _archive_audit(uid: int, uidvalidity: int, dest: str, result: str) -> None:
-    """Append one remote-archive audit row for ``uid``."""
+def _archive_audit(
+    uid: int, uidvalidity: int, dest: str, result: str, detail: str = ""
+) -> None:
+    """Append one remote-archive audit row."""
     _store.append_audit(
         sender="",
         method="remote-archive",
@@ -2379,15 +2382,32 @@ def _archive_audit(uid: int, uidvalidity: int, dest: str, result: str) -> None:
         dry_run=False,
         http_status=None,
         result=result,
-        detail=f"uid={uid} folder={_ARCHIVE_SOURCE} uidvalidity={uidvalidity}",
+        detail=detail
+        or f"uid={uid} folder={_ARCHIVE_SOURCE} uidvalidity={uidvalidity}",
     )
+
+
+def _archive_refusal_audit(
+    uid_list: List[int], uidvalidity: int, dest: str, reason: str
+) -> None:
+    """Audit a refused archive call with the requested UIDs and reason."""
+    try:
+        _archive_audit(
+            0, uidvalidity, dest, "refused",
+            detail=(
+                f"uids={','.join(map(str, uid_list))} folder={_ARCHIVE_SOURCE} "
+                f"uidvalidity={uidvalidity} reason={reason}"
+            ),
+        )
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.error("archive refusal audit failed: %s", exc)
 
 
 # Deliberately NOT decorated with @mcp.tool(): registered only by
 # remote_server.build_server when allow_remote_inbox_archive is true.
-def archive_inbox_messages(  # pylint: disable=too-many-return-statements,too-many-locals
-    uids: List[int],
-    uidvalidity: int,
+def archive_inbox_messages(  # pylint: disable=too-many-return-statements,too-many-locals,too-many-branches,too-many-statements
+    uids: List[StrictInt],
+    uidvalidity: StrictInt,
     confirm: bool = False,
 ) -> dict:
     """Move INBOX messages to the Archive folder (MOVE only, no delete).
@@ -2406,21 +2426,22 @@ def archive_inbox_messages(  # pylint: disable=too-many-return-statements,too-ma
     Returns:
         Envelope dict with simulated, confirmed, allow_remote_inbox_archive,
         blocked_by, gates_evaluated, folder, destination, uidvalidity,
-        results (per-uid moved/not_found/error) and warnings; or an error
-        dict.
+        results (per-uid moved/not_found/error/unknown, uid as string) and
+        warnings; or an error dict.
     """
     dest = _config.actions.archive_folder
-    if dest == _ARCHIVE_SOURCE or dest == _config.actions.trash_folder:
+    if dest.upper() == _ARCHIVE_SOURCE or dest == _config.actions.trash_folder:
         return {
             "error": "invalid_destination",
             "detail": "archive_folder must not be INBOX or the trash folder",
         }
     if not uids or any(
-        isinstance(u, bool) or not isinstance(u, int) or u <= 0 for u in uids
+        isinstance(u, bool) or not isinstance(u, int) or not 0 < u <= 0xFFFFFFFF
+        for u in uids
     ):
         return {
             "error": "invalid_uids",
-            "detail": "uids must be a non-empty list of positive integers",
+            "detail": "uids must be a non-empty list of integers in 1..4294967295",
         }
     uid_list = sorted(set(uids))
     max_moves = _config.actions.max_moves_per_run
@@ -2440,11 +2461,15 @@ def archive_inbox_messages(  # pylint: disable=too-many-return-statements,too-ma
         envelope = _build_simulated_envelope(
             _ARCHIVE_SOURCE, uid_list, gate, dest
         )
+        envelope.pop("allow_confirmed_actions", None)
         envelope["allow_remote_inbox_archive"] = (
             _config.allow_remote_inbox_archive
         )
         return envelope
 
+    unknown = False
+    outcome = None
+    failure = ""
     try:
         # exempt() is entered here, in the thread that does the SELECT.
         with readonly_guard.exempt(readonly_guard.INBOX_ARCHIVE_MOVE):
@@ -2452,7 +2477,9 @@ def archive_inbox_messages(  # pylint: disable=too-many-return-statements,too-ma
                 _ARCHIVE_SOURCE, _BASE / "secrets"
             ) as (imap_rw, live_uv):
                 if live_uv != uidvalidity:
-                    _archive_audit(0, uidvalidity, dest, "refused")
+                    _archive_refusal_audit(
+                        uid_list, uidvalidity, dest, "uidvalidity_changed"
+                    )
                     return {
                         "error": "uidvalidity_changed",
                         "detail": "folder state changed; call list_messages again",
@@ -2460,18 +2487,21 @@ def archive_inbox_messages(  # pylint: disable=too-many-return-statements,too-ma
                         "actual": live_uv,
                     }
                 if not has_capability(imap_rw, "MOVE"):
-                    _archive_audit(0, uidvalidity, dest, "refused")
+                    _archive_refusal_audit(
+                        uid_list, uidvalidity, dest, "move_unsupported"
+                    )
                     return {
                         "error": "move_unsupported",
                         "detail": "server does not advertise MOVE; refusing",
                     }
                 try:
-                    moved, missing = _actions.move_uids_strict(
+                    outcome = _actions.move_uids_strict(
                         imap_rw, uid_list, dest
                     )
-                    failure = ""
+                except MoveOutcomeUnknown as exc:
+                    unknown, failure = True, str(exc)[:200]
                 except ActionsError as exc:
-                    moved, missing, failure = [], [], str(exc)[:200]
+                    failure = str(exc)[:200]
     except (ActionsError, SystemExit) as exc:
         logger.error("archive_inbox_messages session failed: %s", exc)
         return {"error": "imap_session_failed", "detail": str(exc)[:200]}
@@ -2481,20 +2511,28 @@ def archive_inbox_messages(  # pylint: disable=too-many-return-statements,too-ma
 
     results: List[Dict] = []
     for uid_int in uid_list:
-        if failure:
+        if unknown:
+            status, reason = "unknown", failure
+        elif outcome is None:
             status, reason = "error", failure
-        elif uid_int in missing:
+        elif uid_int in outcome.missing:
             status, reason = "not_found", "uid not in INBOX"
-        else:
+        elif uid_int in outcome.moved:
             status, reason = "moved", ""
-        audit = {"moved": "success", "not_found": "not_found"}.get(
-            status, "error"
-        )
-        _archive_audit(uid_int, uidvalidity, dest, audit)
-        results.append({"uid": uid_int, "status": status, "reason": reason})
+        else:
+            status = "error"
+            reason = outcome.error or "still in INBOX after MOVE"
+        results.append({"uid": str(uid_int), "status": status, "reason": reason})
+    try:
+        for entry in results:
+            audit = {"moved": "success", "not_found": "not_found",
+                     "unknown": "unknown"}.get(entry["status"], "error")
+            _archive_audit(int(entry["uid"]), uidvalidity, dest, audit)
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.error("archive audit write failed after live move: %s", exc)
     logger.info(
-        "LIVE remote archive: moved=%d missing=%d dest=%s",
-        len(moved), len(missing), dest,
+        "LIVE remote archive: moved=%d of %d dest=%s",
+        sum(r["status"] == "moved" for r in results), len(results), dest,
     )
     return {
         "simulated": False,
