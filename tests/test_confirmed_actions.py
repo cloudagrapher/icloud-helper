@@ -42,6 +42,7 @@ def _make_global_config(
     archive_folder: str = "Archive",
     trash_folder: str = "Deleted Messages",
     read_folders=None,
+    allow_remote_inbox_archive: bool = False,
 ) -> GlobalConfig:
     """Return a GlobalConfig with the given settings."""
     from icloud_helper.policy import (
@@ -62,6 +63,7 @@ def _make_global_config(
         unsubscribe_allowed_domains=[],
         flagged=FlaggedConfig(),
         allow_confirmed_actions=allow_confirmed_actions,
+        allow_remote_inbox_archive=allow_remote_inbox_archive,
         read=ReadConfig(
             folders=read_folders or ["INBOX", "Junk", "Archive"],
             max_snippet_bytes=8192,
@@ -1032,3 +1034,138 @@ class TestUnsubscribeMessageGatesEvaluated:
         assert gates.index("dkim_dmarc") < gates.index("master_switch"), (
             f"'dkim_dmarc' must precede 'master_switch' in gates_evaluated; got: {gates}"
         )
+
+
+# ---------------------------------------------------------------------------
+# archive_inbox_messages (remote INBOX -> Archive, own flag)
+# ---------------------------------------------------------------------------
+
+
+def _archive_imap(search=b"101 102", move=("OK", [b"done"]), caps=b"IMAP4rev1 MOVE"):
+    """Mock IMAP that answers SEARCH and MOVE and advertises ``caps``."""
+    imap = MagicMock(spec=imaplib.IMAP4_SSL)
+    imap.capability.return_value = ("OK", [caps])
+
+    def _uid(command, *args):
+        if command == "SEARCH":
+            return ("OK", [search])
+        if command == "MOVE":
+            return move
+        raise AssertionError(f"unexpected UID {command}")
+
+    imap.uid.side_effect = _uid
+    return imap
+
+
+def _run_archive(imap, uids=(101, 102), uv=12345, live_uv=12345, confirm=True,
+                 flag=True, **cfg_kw):
+    """Call archive_inbox_messages; return (result, session mock, audit mock)."""
+    cfg = _make_global_config(allow_remote_inbox_archive=flag, **cfg_kw)
+
+    @contextmanager
+    def _session(folder, secrets):
+        yield imap, live_uv
+
+    with patch.object(srv, "_config", cfg), \
+            patch.object(_actions, "open_readwrite_session",
+                         side_effect=_session) as sess, \
+            patch.object(srv._store, "append_audit") as audit:
+        result = srv.archive_inbox_messages(list(uids), uv, confirm)
+    return result, sess, audit
+
+
+class TestArchiveInboxMessages:
+    def test_flag_off_is_simulated_and_names_flag(self) -> None:
+        result, sess, _ = _run_archive(_archive_imap(), flag=False)
+        assert result["simulated"] is True
+        assert result["blocked_by"] == "master_switch"
+        assert "allow_remote_inbox_archive" in result["results"][0]["reason"]
+        sess.assert_not_called()
+
+    def test_confirm_false_is_simulated(self) -> None:
+        result, sess, _ = _run_archive(_archive_imap(), confirm=False)
+        assert result["simulated"] is True
+        assert result["blocked_by"] == "confirm"
+        sess.assert_not_called()
+
+    def test_uidvalidity_zero_is_simulated(self) -> None:
+        result, sess, _ = _run_archive(_archive_imap(), uv=0)
+        assert result["blocked_by"] == "uidvalidity"
+        sess.assert_not_called()
+
+    def test_allow_confirmed_actions_alone_does_not_arm(self) -> None:
+        result, sess, _ = _run_archive(
+            _archive_imap(), flag=False, allow_confirmed_actions=True
+        )
+        assert result["simulated"] is True
+        sess.assert_not_called()
+
+    def test_uidvalidity_mismatch_refused(self) -> None:
+        imap = _archive_imap()
+        result, _, audit = _run_archive(imap, live_uv=999)
+        assert result["error"] == "uidvalidity_changed"
+        imap.uid.assert_not_called()
+        assert audit.call_count == 1
+        assert audit.call_args.kwargs["result"] == "refused"
+
+    def test_no_move_capability_refused(self) -> None:
+        imap = _archive_imap(caps=b"IMAP4rev1 IDLE")
+        result, _, audit = _run_archive(imap)
+        assert result["error"] == "move_unsupported"
+        imap.uid.assert_not_called()
+        imap.copy.assert_not_called()
+        imap.store.assert_not_called()
+        imap.expunge.assert_not_called()
+        assert audit.call_args.kwargs["result"] == "refused"
+
+    def test_happy_path(self) -> None:
+        imap = _archive_imap()
+        result, sess, audit = _run_archive(imap)
+        assert sess.call_args.args[0] == "INBOX"
+        assert result["simulated"] is False
+        assert result["destination"] == "Archive"
+        assert [r["status"] for r in result["results"]] == ["moved", "moved"]
+        move_calls = [c for c in imap.uid.call_args_list
+                      if c.args[0] == "MOVE"]
+        assert len(move_calls) == 1
+        assert move_calls[0].args == ("MOVE", "101,102", '"Archive"')
+        assert audit.call_count == 2
+        kw = audit.call_args_list[0].kwargs
+        assert kw["method"] == "remote-archive"
+        assert kw["result"] == "success"
+        assert kw["detail"] == "uid=101 folder=INBOX uidvalidity=12345"
+
+    def test_missing_uid_is_not_found(self) -> None:
+        imap = _archive_imap(search=b"101")
+        result, _, audit = _run_archive(imap)
+        assert [r["status"] for r in result["results"]] == [
+            "moved", "not_found"]
+        assert audit.call_args_list[1].kwargs["result"] == "not_found"
+        move = [c for c in imap.uid.call_args_list if c.args[0] == "MOVE"][0]
+        assert move.args[1] == "101"
+
+    def test_move_no_marks_all_error(self) -> None:
+        imap = _archive_imap(move=("NO", [b"nope"]))
+        result, _, audit = _run_archive(imap)
+        assert [r["status"] for r in result["results"]] == ["error", "error"]
+        assert all(c.kwargs["result"] == "error"
+                   for c in audit.call_args_list)
+
+    @pytest.mark.parametrize("uids", [[], [0], [-5, 3], [True]])
+    def test_invalid_uids_rejected_before_session(self, uids) -> None:
+        result, sess, _ = _run_archive(_archive_imap(), uids=uids)
+        assert result["error"] == "invalid_uids"
+        sess.assert_not_called()
+
+    def test_too_many_uids_rejected_before_session(self) -> None:
+        result, sess, _ = _run_archive(
+            _archive_imap(), uids=range(1, 52))
+        assert result["error"] == "too_many_uids"
+        sess.assert_not_called()
+
+    def test_inbox_or_trash_destination_refused(self) -> None:
+        for kw in ({"archive_folder": "INBOX"},
+                   {"archive_folder": "Deleted Messages"}):
+            result, sess, _ = _run_archive(_archive_imap(), **kw)
+            assert result["error"] == "invalid_destination"
+            sess.assert_not_called()

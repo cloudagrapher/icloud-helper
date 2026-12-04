@@ -11,7 +11,12 @@ import imaplib
 import unittest
 from unittest.mock import MagicMock, call, patch
 
-from icloud_helper.actions import move_message, trash_message
+from icloud_helper.actions import (
+    ActionsError,
+    move_message,
+    move_uids_strict,
+    trash_message,
+)
 from icloud_helper.disposition import DispositionResult
 
 
@@ -368,3 +373,50 @@ class TestSpecialUseResolutionInActions(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMoveUidsStrict(unittest.TestCase):
+    """move_uids_strict: SEARCH + one MOVE, nothing else."""
+
+    def test_only_search_and_move(self) -> None:
+        imap = _make_imap()
+        imap.uid.side_effect = [("OK", [b"5 7"]), ("OK", [b""])]
+        moved, missing = move_uids_strict(imap, [7, 5, 9], "Archive")
+        self.assertEqual((moved, missing), ([5, 7], [9]))
+        cmds = [c.args[0] for c in imap.uid.call_args_list]
+        self.assertEqual(cmds, ["SEARCH", "MOVE"])
+        self.assertEqual(
+            imap.uid.call_args_list[1].args, ("MOVE", "5,7", '"Archive"')
+        )
+        imap.create.assert_not_called()
+        imap.copy.assert_not_called()
+        imap.store.assert_not_called()
+        imap.expunge.assert_not_called()
+        imap.list.assert_not_called()
+
+    def test_none_present_issues_no_move(self) -> None:
+        imap = _make_imap()
+        imap.uid.side_effect = [("OK", [b""])]
+        self.assertEqual(move_uids_strict(imap, [1], "Archive"), ([], [1]))
+        self.assertEqual(imap.uid.call_count, 1)
+
+    def test_move_no_raises(self) -> None:
+        imap = _make_imap()
+        imap.uid.side_effect = [("OK", [b"1"]), ("NO", [b"x"])]
+        with self.assertRaises(ActionsError):
+            move_uids_strict(imap, [1], "Archive")
+
+    def test_source_has_no_forbidden_calls(self) -> None:
+        import ast
+        import inspect
+        import textwrap
+
+        tree = ast.parse(textwrap.dedent(inspect.getsource(move_uids_strict)))
+        banned = {"create", "expunge", "copy", "store"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute):
+                self.assertNotIn(node.attr.lower(), banned)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                self.assertNotIn(
+                    node.value.upper(), {"COPY", "STORE", "EXPUNGE", "CREATE"}
+                )

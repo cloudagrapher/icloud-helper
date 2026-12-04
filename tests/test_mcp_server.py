@@ -137,6 +137,7 @@ class TestToolRegistrations:
         registered = set(mcp._tool_manager.tools.keys())
         missing = _EXPECTED_TOOL_NAMES - registered
         assert not missing, f"Tools not registered on mcp server: {missing}"
+        assert "archive_inbox_messages" not in registered
 
 
 # ---------------------------------------------------------------------------
@@ -1029,6 +1030,7 @@ class TestGetConfig:
             "archive_folder",
             "trash_folder",
             "allow_confirmed_actions",
+            "allow_remote_inbox_archive",
             "allow_delete",
             "allow_mcp_policy_writes",
             "dry_run",
