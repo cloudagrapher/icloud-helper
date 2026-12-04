@@ -35,6 +35,12 @@ allow_mcp_policy_writes = false
 # When true the MCP server emits a WARNING at startup.
 allow_confirmed_actions = true   # armed 2026-06-30 for local Cowork live actions; server logs a WARNING at startup
 
+# Remote INBOX -> Archive move (archive_inbox_messages, HTTP server only).
+# Independent of allow_confirmed_actions and dry_run. When true the remote
+# server registers the tool and logs a WARNING at startup. Kill switch: set
+# false and restart.
+allow_remote_inbox_archive = false
+
 # B.1: Trust-hint allowlist for one-click POST targets.
 # Hosts on this list skip the pending_review deferred step.
 # Empty list falls back to the hardcoded defaults in icloud_helper/unsubscribe.py.

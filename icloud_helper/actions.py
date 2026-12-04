@@ -21,9 +21,10 @@ import imaplib
 import logging
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator, Tuple
+from typing import Iterator, List, Tuple
 
 from icloud_helper.disposition import (
+    _encode_mailbox,
     DispositionResult,
     move_to_folder,
     resolve_special_use_mailbox,
@@ -34,6 +35,7 @@ from icloud_helper.flagged import get_uidvalidity
 from icloud_helper.imap_client import (
     connect_and_login,
     select_folder_readwrite,
+    uid_search,
 )
 from icloud_helper.secrets import read_secret
 
@@ -194,3 +196,40 @@ def trash_message(
         success=result.success,
         detail=result.detail,
     )
+
+
+def move_uids_strict(
+    imap: imaplib.IMAP4_SSL,
+    uids: List[int],
+    dest: str,
+) -> Tuple[List[int], List[int]]:
+    """Move ``uids`` with one RFC 6851 ``UID MOVE``; no fallback of any kind.
+
+    Issues only ``UID SEARCH`` (to learn which UIDs still exist) and one
+    ``UID MOVE``.  Never CREATE, COPY, STORE or EXPUNGE.  The caller must
+    have checked the MOVE capability.
+
+    Args:
+        imap: Connection with the source folder selected read-write.
+        uids: Requested UIDs.
+        dest: Destination mailbox name (plain, unquoted).
+
+    Returns:
+        Tuple of (moved UIDs, missing UIDs), both sorted.
+
+    Raises:
+        ActionsError: If the server answers the MOVE with a non-OK status.
+    """
+    wanted = sorted(set(uids))
+    uid_set = ",".join(str(u) for u in wanted)
+    wanted_set = set(wanted)
+    present = [u for u in uid_search(imap, f"UID {uid_set}") if u in wanted_set]
+    missing = [u for u in wanted if u not in set(present)]
+    if not present:
+        return [], missing
+    status, data = imap.uid(
+        "MOVE", ",".join(str(u) for u in present), _encode_mailbox(dest)
+    )
+    if status != "OK":
+        raise ActionsError(f"UID MOVE refused: {data!r}"[:200])
+    return present, missing

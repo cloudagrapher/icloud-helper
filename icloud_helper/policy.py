@@ -127,6 +127,10 @@ class GlobalConfig:  # pylint: disable=too-many-instance-attributes
     flagged: FlaggedConfig = field(default_factory=FlaggedConfig)
     # F6: Gate for the confirmed-action MCP tools.  Default false (safe).
     allow_confirmed_actions: bool = False
+    # Remote INBOX->Archive move (archive_inbox_messages on the HTTP server).
+    # Independent of allow_confirmed_actions and dry_run: each is its own
+    # switch.  Default false (safe).
+    allow_remote_inbox_archive: bool = False
     read: ReadConfig = field(default_factory=ReadConfig)
     actions: ActionsConfig = field(default_factory=ActionsConfig)
     attachments: AttachmentsConfig = field(default_factory=AttachmentsConfig)
@@ -265,6 +269,9 @@ def load_config(config_path: Path) -> GlobalConfig:
         flagged=flagged_cfg,
         allow_confirmed_actions=bool(
             data.get("allow_confirmed_actions", False)
+        ),
+        allow_remote_inbox_archive=bool(
+            data.get("allow_remote_inbox_archive", False)
         ),
         read=read_cfg,
         actions=actions_cfg,

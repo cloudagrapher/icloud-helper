@@ -15,7 +15,10 @@ import ssl
 import sys
 from typing import Dict, List
 
-from icloud_helper.readonly_guard import assert_writes_allowed
+from icloud_helper.readonly_guard import (
+    INBOX_ARCHIVE_MOVE,
+    assert_writes_allowed,
+)
 
 log = logging.getLogger(__name__)
 
@@ -123,6 +126,34 @@ def uid_search(imap: imaplib.IMAP4_SSL, criterion: str) -> List[int]:
     if isinstance(raw, bytes):
         raw = raw.decode("ascii", errors="ignore")
     return sorted(int(p) for p in str(raw).split() if p.isdigit())
+
+
+def has_capability(imap: imaplib.IMAP4_SSL, name: str) -> bool:
+    """Return True if the server advertises ``name`` (e.g. ``"MOVE"``).
+
+    Issues a fresh CAPABILITY after login rather than trusting the cached
+    ``imap.capabilities`` from the greeting.
+
+    Args:
+        imap: Authenticated IMAP connection.
+        name: Capability token, case-insensitive.
+
+    Returns:
+        True if present; False if absent or the command fails.
+    """
+    try:
+        status, data = imap.capability()
+    except imaplib.IMAP4.error as exc:
+        log.warning("CAPABILITY error: %s", exc)
+        return False
+    if status != "OK" or not data:
+        return False
+    tokens: List[str] = []
+    for item in data:
+        if isinstance(item, bytes):
+            item = item.decode("ascii", errors="ignore")
+        tokens.extend(str(item).upper().split())
+    return name.upper() in tokens
 
 
 def fetch_all_message_ids(imap: imaplib.IMAP4_SSL) -> List[int]:
@@ -268,7 +299,10 @@ def select_folder_readwrite(imap: imaplib.IMAP4_SSL, folder: str) -> int:
             select_folder_readonly behaviour so callers need not handle
             the imap logout separately).
     """
-    assert_writes_allowed("IMAP read-write SELECT")
+    assert_writes_allowed(
+        "IMAP read-write SELECT",
+        exemption=INBOX_ARCHIVE_MOVE if folder == "INBOX" else None,
+    )
     status, data = imap.select(folder, readonly=False)
     if status != "OK":
         log.error("Failed to select folder %r (rw): %s", folder, data)
