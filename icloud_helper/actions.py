@@ -26,6 +26,8 @@ from typing import Iterator, List, NamedTuple, Optional, Set, Tuple
 
 from icloud_helper.disposition import (
     _encode_mailbox,
+    _LIST_FLAGS_RE,
+    _LIST_MBOX_RE,
     DispositionResult,
     move_to_folder,
     resolve_special_use_mailbox,
@@ -197,6 +199,50 @@ def trash_message(
         success=result.success,
         detail=result.detail,
     )
+
+
+def normalise_mailbox(raw: str) -> str:
+    """Casefold a raw (modified UTF-7) mailbox name for comparison.
+
+    Drops ``=`` padding inside ``&...-`` runs: disposition._modified_utf7
+    emits ``&APY=-`` where servers send ``&APY-``, so the two spellings
+    of one name must compare equal.
+    """
+    return re.sub(
+        r"&([^-]*)-", lambda m: "&" + m.group(1).replace("=", "") + "-", raw
+    ).casefold()
+
+
+def trash_or_junk_mailboxes(imap: imaplib.IMAP4_SSL) -> Set[str]:
+    """Return casefolded raw LIST names carrying \\Trash or \\Junk.
+
+    Unlike disposition.resolve_special_use_mailbox this fails closed: a LIST
+    error means the caller cannot tell, so it must refuse.  Names are the
+    server's raw (modified UTF-7) form.
+
+    Raises:
+        ActionsError: On IMAP error, socket error or non-OK LIST.
+    """
+    try:
+        status, data = imap.list('""', "*")
+    except (imaplib.IMAP4.error, OSError) as exc:
+        raise ActionsError(f"special-use LIST failed: {exc}"[:200]) from exc
+    if status != "OK":
+        raise ActionsError(f"special-use LIST returned {status}")
+    names: Set[str] = set()
+    for item in data or []:
+        if item is None:
+            continue
+        line = item.decode("ascii", errors="replace") if isinstance(
+            item, bytes) else str(item)
+        flags = _LIST_FLAGS_RE.search(line)
+        mbox = _LIST_MBOX_RE.search(line)
+        if not flags or not mbox:
+            continue
+        lowered = flags.group(1).lower()
+        if "\\trash" in lowered or "\\junk" in lowered:
+            names.add(normalise_mailbox(mbox.group(1) or mbox.group(2)))
+    return names
 
 
 class MoveOutcomeUnknown(ActionsError):

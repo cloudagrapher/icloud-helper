@@ -51,7 +51,7 @@ from icloud_helper.unsubscribe import (
     unsubscribe_one_click,
 )
 from icloud_helper import actions as _actions
-from icloud_helper.disposition import resolve_special_use_mailbox
+from icloud_helper.disposition import _encode_mailbox
 from icloud_helper.actions import ActionsError, MoveOutcomeUnknown
 from icloud_helper import read_surface
 from icloud_helper.auth import check_sender_auth, extract_auth_signals
@@ -2502,16 +2502,25 @@ def archive_inbox_messages(  # pylint: disable=too-many-return-statements,too-ma
                         "error": "move_unsupported",
                         "detail": "server does not advertise MOVE; refusing",
                     }
-                for flag in (r"\Trash", r"\Junk"):
-                    special = resolve_special_use_mailbox(imap_rw, flag, "")
-                    if special and special.casefold() == dest.casefold():
-                        _archive_refusal_audit(
-                            uid_list, uidvalidity, dest, "invalid_destination"
-                        )
-                        return {
-                            "error": "invalid_destination",
-                            "detail": f"archive_folder is the server's {flag} mailbox",
-                        }
+                try:
+                    protected = _actions.trash_or_junk_mailboxes(imap_rw)
+                except ActionsError as exc:
+                    logger.error("archive special-use check failed: %s", exc)
+                    _archive_refusal_audit(
+                        uid_list, uidvalidity, dest, "special_use_check_failed"
+                    )
+                    return {
+                        "error": "special_use_check_failed",
+                        "detail": "could not verify destination; refusing",
+                    }
+                if _actions.normalise_mailbox(_encode_mailbox(dest).strip('"')) in protected:
+                    _archive_refusal_audit(
+                        uid_list, uidvalidity, dest, "invalid_destination"
+                    )
+                    return {
+                        "error": "invalid_destination",
+                        "detail": "archive_folder is a server Trash or Junk mailbox",
+                    }
                 _archive_refusal_audit(
                     uid_list, uidvalidity, dest, "attempt", result="attempt"
                 )

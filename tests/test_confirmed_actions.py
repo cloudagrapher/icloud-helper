@@ -1046,6 +1046,7 @@ def _archive_imap(search=b"101 102", move=("OK", [b"done"]), caps=b"IMAP4rev1 MO
     """Mock IMAP: SEARCH reflects moves; MOVE OK empties the source set."""
     imap = MagicMock(spec=imaplib.IMAP4_SSL)
     imap.capability.return_value = ("OK", [caps])
+    imap.list.return_value = ("OK", [])
     state = {"search": search}
 
     def _uid(command, *args):
@@ -1229,6 +1230,29 @@ class TestArchiveInboxMessages:
             _archive_imap(), archive_folder="deleted messages")
         assert result["error"] == "invalid_destination"
         sess.assert_not_called()
+
+    def test_list_failure_fails_closed(self) -> None:
+        for kind in ("no", "raise", "oserror"):
+            imap = _archive_imap()
+            if kind == "no":
+                imap.list.return_value = ("NO", [b"x"])
+            elif kind == "raise":
+                imap.list.side_effect = imaplib.IMAP4.error("boom")
+            else:
+                imap.list.side_effect = TimeoutError("t")
+            result, _, audit = _run_archive(imap)
+            assert result["error"] == "special_use_check_failed"
+            assert "MOVE" not in [c.args[0] for c in imap.uid.call_args_list]
+            assert audit.call_args.kwargs["result"] == "refused"
+            assert "special_use_check_failed" in audit.call_args.kwargs["detail"]
+
+    def test_non_ascii_destination_matches_utf7_junk(self) -> None:
+        imap = _archive_imap()
+        imap.list.return_value = (
+            "OK", [b'(\\HasNoChildren \\Junk) "/" "Gel&APY-schte"'])
+        result, _, _ = _run_archive(imap, archive_folder="Gel\u00f6schte")
+        assert result["error"] == "invalid_destination"
+        assert "MOVE" not in [c.args[0] for c in imap.uid.call_args_list]
 
     def test_special_use_junk_destination_refused(self) -> None:
         imap = _archive_imap()
